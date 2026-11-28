@@ -7510,8 +7510,10 @@ for (const build of ["browser", "webgl"] as const) {
             if (!requireExact) {
               const aa = take(renderGpuAhead.call(engine, bg, 8));
               await drain(engine);
-              const ap = take(renderGpu.call(engine, w, h, zoom, x, y, dpr, bg, false, -1, true));
+              // A moving present between slices keeps the completed direct frame on screen.
+              const ap = take(renderGpu.call(engine, w, h, zoom, x, y, dpr, bg, true, -1, true));
               await drain(engine);
+              if (ap.exact) exactSnapshots.push(await readPx(engine));
               afterAhead = { pending: aa.pending, inProgress: aa.inProgress };
               afterPresent = {
                 pending: ap.pending,
@@ -7579,7 +7581,7 @@ for (const build of ["browser", "webgl"] as const) {
             const diff = diffStats(s.pixels, ref.pixels);
             let wrongExact = 0;
             for (const snap of s.exactSnapshots) {
-              if (diffStats(snap, ref.pixels).maxDelta > 2) wrongExact++;
+              if (diffStats(snap, ref.pixels).maxDelta !== 0) wrongExact++;
             }
             return {
               name: s.name,
@@ -7620,14 +7622,15 @@ for (const build of ["browser", "webgl"] as const) {
         expect(row.afterPresent.inProgress, `${row.name} stays idle on follow-up present`).toBe(
           false,
         );
-        expect(row.exact, `${row.name} must report inexact under tight 48 MiB budget`).toBe(false);
-        expect(row.reduced, `${row.name} inexact direct tiles report reduced > 0`).toBeGreaterThan(
-          0,
-        );
-        expect(
-          row.afterPresent.reduced,
-          `${row.name} follow-up present preserves reduced > 0`,
-        ).toBeGreaterThan(0);
+        if (row.exact) {
+          expect(row.diff.maxDelta, `${row.name} exact pixels match the reference`).toBe(0);
+        } else {
+          expect(row.reduced, `${row.name} degraded tiles report reduced`).toBeGreaterThan(0);
+          expect(
+            row.afterPresent.reduced,
+            `${row.name} follow-up present preserves the reduction`,
+          ).toBeGreaterThan(0);
+        }
         expect(
           row.diff.maxDelta,
           `${row.name} degraded direct tiles stay visibly closer than CoarseWhole (74-92)`,

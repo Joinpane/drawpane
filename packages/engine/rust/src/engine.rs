@@ -231,6 +231,7 @@ struct WideRefused {
     view_bits: [u64; 6],
     size: (u32, u32),
     level: WideRefusal,
+    retry_pixels: usize,
 }
 
 #[cfg(feature = "gpu-common")]
@@ -248,7 +249,7 @@ struct HaloCache {
 enum WideBlurCandidate {
     None,
     Ready(crate::halo::WideBlurPlan),
-    MemoryLimited,
+    MemoryLimited(usize),
 }
 
 pub struct Engine {
@@ -1609,6 +1610,98 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "gpu-common")]
+    fn wide_refusal_for(&self, view: Affine, size: (u32, u32)) -> Option<WideRefused> {
+        self.wide_refused.filter(|c| {
+            c.generation == self.generation && c.view_bits == view.as_coeffs().map(f64::to_bits) && c.size == size
+        })
+    }
+
+    /// Records the next fallback when either foreground or ahead work hits a limit.
+    #[cfg(feature = "gpu-common")]
+    #[inline(never)]
+    fn refuse_wide_tiles(&mut self, view: Affine, size: (u32, u32), halo: i32, cache: bool) -> Option<i32> {
+        let level = if cache {
+            WideRefusal::CacheOnly
+        } else if halo > 0 {
+            WideRefusal::DegradedHalo
+        } else {
+            WideRefusal::All
+        };
+        let retry_pixels = self.wide_refusal_for(view, size).map_or_else(
+            || {
+                let level = crate::tiles::Level::of(view).map(|(l, _)| l);
+                let room = self
+                    .gpu
+                    .as_ref()
+                    .expect("GPU attached")
+                    .wide_blur_limits(self.generation, level);
+                // Retry after enough room for one more MiB of capture work is available.
+                room.mem_pixels
+                    .saturating_add((1 << 20) / crate::gpu::WIDE_BLUR_BYTES_PER_PIXEL)
+            },
+            |c| c.retry_pixels,
+        );
+        let view_bits = view.as_coeffs().map(f64::to_bits);
+        self.wide_refused = Some(WideRefused {
+            generation: self.generation,
+            size,
+            view_bits,
+            level,
+            retry_pixels,
+        });
+        let next_halo = (level != WideRefusal::All).then(|| self.degraded_wide_halo(Some(level)));
+        self.halo_cache = next_halo.map(|halo| HaloCache {
+            generation: self.generation,
+            view_bits,
+            size,
+            halo,
+            wide: false,
+            wide_degraded: true,
+        });
+        self.wide_plan_cache = None;
+        next_halo
+    }
+
+    #[cfg(feature = "gpu-common")]
+    fn retry_wide_ahead(&mut self, last: crate::tiles::Last) {
+        let Some(refusal) = self.wide_refusal_for(last.view, last.size) else {
+            return;
+        };
+        let level = crate::tiles::Level::of(last.view).map(|(l, _)| l);
+        let gpu = self.gpu.as_ref().expect("GPU attached");
+        let limits = gpu.wide_blur_limits(self.generation, level);
+        if limits.mem_pixels < refusal.retry_pixels {
+            return;
+        }
+        let visible = Rect::new(0.0, 0.0, f64::from(last.size.0), f64::from(last.size.1));
+        let (_, _, _, candidate) =
+            self.reader_halo_plan(last.view, Some(visible), true, gpu.halo_replay_limit(), Some(limits));
+        match candidate {
+            WideBlurCandidate::Ready(plan) => {
+                self.halo_cache = Some(HaloCache {
+                    generation: self.generation,
+                    view_bits: refusal.view_bits,
+                    size: last.size,
+                    halo: plan.residual_halo,
+                    wide: true,
+                    wide_degraded: false,
+                });
+                self.wide_plan_cache = Some(plan);
+                self.wide_refused = None;
+            }
+            WideBlurCandidate::MemoryLimited(pixels) => {
+                self.wide_refused = Some(WideRefused {
+                    retry_pixels: pixels,
+                    ..refusal
+                });
+            }
+            WideBlurCandidate::None => {
+                self.wide_refused = None;
+            }
+        }
+    }
+
     /// Draws tiles on the GPU for the next frame of the view last drawn, for at most
     /// `budget_ms` (`Gpu::ahead`): what a browser runs between frames at rest.
     #[cfg(feature = "gpu-common")]
@@ -1626,6 +1719,7 @@ impl Engine {
         let Some(last) = gpu.last() else {
             return Ok(DrawStats::default());
         };
+        self.retry_wide_ahead(last);
         let (halo, wide_plan, wide_degraded) = match self.cached_halo(last.view, last.size) {
             Ok(h) => h,
             // A view drawn as whole frames: no tiles of its own to draw ahead, only the overview.
@@ -1639,69 +1733,14 @@ impl Engine {
             Err(e) => return Err(e),
         };
         let wide = wide_plan.is_some();
-        let wide_mode = if let Some(ref wp) = wide_plan {
-            crate::gpu::WideTileMode::Cache(wp)
-        } else if wide_degraded {
-            crate::gpu::WideTileMode::Degraded
-        } else {
-            crate::gpu::WideTileMode::None
-        };
+        let wide_mode = crate::gpu::WideTileMode::for_plan(wide_plan.as_ref(), wide_degraded);
         let gpu = self
             .gpu
             .as_mut()
             .ok_or_else(|| EngineError::new(ErrorCode::State, "no GPU attached"))?;
         match gpu.ahead(&self.store, background, self.generation, halo, wide_mode, budget_ms) {
-            Err(e) if e.code == ErrorCode::Limit && wide => {
-                let degraded_halo = self.degraded_wide_halo(Some(WideRefusal::CacheOnly));
-                let view_bits = last.view.as_coeffs().map(f64::to_bits);
-                self.wide_refused = Some(WideRefused {
-                    generation: self.generation,
-                    view_bits,
-                    size: last.size,
-                    level: WideRefusal::CacheOnly,
-                });
-                self.halo_cache = Some(HaloCache {
-                    generation: self.generation,
-                    view_bits,
-                    size: last.size,
-                    halo: degraded_halo,
-                    wide: false,
-                    wide_degraded: true,
-                });
-                self.wide_plan_cache = None;
-                Ok(DrawStats {
-                    pending: 1,
-                    in_progress: true,
-                    ..DrawStats::default()
-                })
-            }
-            Err(e) if e.code == ErrorCode::Limit && wide_degraded => {
-                let view_bits = last.view.as_coeffs().map(f64::to_bits);
-                if halo > 0 {
-                    self.wide_refused = Some(WideRefused {
-                        generation: self.generation,
-                        view_bits,
-                        size: last.size,
-                        level: WideRefusal::DegradedHalo,
-                    });
-                    self.halo_cache = Some(HaloCache {
-                        generation: self.generation,
-                        view_bits,
-                        size: last.size,
-                        halo: 0,
-                        wide: false,
-                        wide_degraded: true,
-                    });
-                } else {
-                    self.wide_refused = Some(WideRefused {
-                        generation: self.generation,
-                        view_bits,
-                        size: last.size,
-                        level: WideRefusal::All,
-                    });
-                    self.halo_cache = None;
-                }
-                self.wide_plan_cache = None;
+            Err(e) if e.code == ErrorCode::Limit && (wide || wide_degraded) => {
+                self.refuse_wide_tiles(last.view, last.size, halo, wide);
                 Ok(DrawStats {
                     pending: 1,
                     in_progress: true,
@@ -1745,18 +1784,12 @@ impl Engine {
         camera.check()?;
         self.check_supported()?;
         let view = camera.view();
-        let view_level = crate::tiles::Level::of(view).map(|(l, _)| l);
-        let (replay_limit, cached_gpu_halo, max_apron, wide_limits) = {
+        let (replay_limit, cached_gpu_halo, max_apron) = {
             let gpu = self
                 .gpu
                 .as_ref()
                 .ok_or_else(|| EngineError::new(ErrorCode::State, "no GPU attached"))?;
-            (
-                gpu.halo_replay_limit(),
-                gpu.tiles.halo(),
-                gpu.max_view_apron(),
-                gpu.wide_blur_limits(self.generation, view_level),
-            )
+            (gpu.halo_replay_limit(), gpu.tiles.halo(), gpu.max_view_apron())
         };
         if let Some(g) = self.gpu.as_mut() {
             g.note_input(view, (width, height), options.moving);
@@ -1779,13 +1812,13 @@ impl Engine {
             c.generation == self.generation
                 && c.view_bits == view_bits
                 && c.size == (width, height)
-                && (!reuse_moving_halo || c.halo == cached_gpu_halo)
+                && (!(reuse_moving_halo || (composite_only && options.moving)) || c.halo == cached_gpu_halo)
                 && (!c.wide || self.wide_plan_cache.is_some())
         });
         let unverified_halo =
             (composite_only || reuse_moving_halo) && !self.store.readers().is_empty() && halo_match.is_none();
-        let (halo_opt, mut halo_plan, mut wide_plan, wide_degraded) = if composite_only || reuse_moving_halo {
-            let (h, wp, deg) = if composite_only && !reuse_moving_halo && !options.moving {
+        let (halo_opt, halo_plan, wide_plan, wide_degraded) = if composite_only || reuse_moving_halo {
+            let (h, wp, deg) = if composite_only {
                 match halo_match {
                     Some(c) => (
                         c.halo,
@@ -1810,15 +1843,20 @@ impl Engine {
             {
                 (Some(c.halo), None, None, c.wide_degraded)
             } else {
-                let wide_refusal = self
-                    .wide_refused
-                    .filter(|c| {
-                        c.generation == self.generation && c.view_bits == view_bits && c.size == (width, height)
-                    })
+                let req_wide = (plan_viewport && !options.moving).then(|| {
+                    let level = crate::tiles::Level::of(view).map(|(l, _)| l);
+                    self.gpu
+                        .as_ref()
+                        .expect("GPU attached")
+                        .wide_blur_limits(self.generation, level)
+                });
+                let refusal = self.wide_refusal_for(view, (width, height));
+                let wide_refusal = refusal
+                    .filter(|c| req_wide.is_none_or(|limits| limits.mem_pixels < c.retry_pixels))
                     .map(|c| c.level);
-                let wide_refused = wide_refusal.is_some();
-                let wide_degraded_refused = matches!(wide_refusal, Some(WideRefusal::All));
-                let req_wide = (plan_viewport && !options.moving).then_some(wide_limits);
+                if refusal.is_some() && wide_refusal.is_none() {
+                    self.wide_refused = None;
+                }
                 let (reach, _, halo_plan, cand_wide) =
                     self.reader_halo_plan(view, Some(frame_rect), plan_viewport, replay_limit, req_wide);
                 let native_fits = halo_plan.as_ref().is_none_or(|p| {
@@ -1831,14 +1869,25 @@ impl Engine {
                     && reach > f64::from(self.store.limits.halo)
                     && (reach > f64::from(max_apron) || !native_fits);
                 let (use_wide, wide_mem_limited) = match cand_wide {
-                    WideBlurCandidate::Ready(wp) if wants_wide && !wide_refused => (Some(wp), false),
-                    WideBlurCandidate::Ready(_) if wants_wide && wide_refused => (None, true),
-                    WideBlurCandidate::MemoryLimited if wants_wide => (None, true),
+                    WideBlurCandidate::Ready(wp) if wants_wide && wide_refusal.is_none() => (Some(wp), false),
+                    WideBlurCandidate::Ready(_) if wants_wide => (None, true),
+                    WideBlurCandidate::MemoryLimited(pixels) if wants_wide => {
+                        if wide_refusal.is_none() {
+                            self.wide_refused = Some(WideRefused {
+                                generation: self.generation,
+                                view_bits,
+                                size: (width, height),
+                                level: WideRefusal::CacheOnly,
+                                retry_pixels: pixels,
+                            });
+                        }
+                        (None, true)
+                    }
                     _ => (None, false),
                 };
                 let (halo_opt, wide_active, degraded) = if let Some(ref wp) = use_wide {
                     (Some(wp.residual_halo), true, false)
-                } else if wide_mem_limited && !wide_degraded_refused {
+                } else if wide_mem_limited && wide_refusal != Some(WideRefusal::All) {
                     // Wide blur cache does not fit GPU memory: fall back to compact degraded tiles
                     // reported as inexact (`exact = false, reduced > 0`) instead of CoarseWhole.
                     (Some(self.degraded_wide_halo(wide_refusal)), false, true)
@@ -1948,9 +1997,6 @@ impl Engine {
         } else {
             None
         };
-        // A view at rest drawn as a whole frame draws it over slices (`Gpu::render_whole_sliced`),
-        // never all at once in a frame with a budget.
-        let sliced = !options.moving && options.budget_ms > 0.0;
         let shown_halo = if composite_only {
             gpu.present_sliced_frame(&self.store, view, (width, height), self.generation, background)
         } else {
@@ -1962,224 +2008,17 @@ impl Engine {
         } else if let Some(shown) = shown_halo {
             shown?
         } else if let Some(halo) = halo_opt {
-            let wide_mode = if let Some(ref wp) = wide_plan {
-                crate::gpu::WideTileMode::Cache(wp)
-            } else if wide_degraded {
-                crate::gpu::WideTileMode::Degraded
-            } else {
-                crate::gpu::WideTileMode::None
-            };
-            match gpu.render(
-                &self.store,
+            self.render_gpu_tiles(
                 &frame,
                 background,
-                self.generation,
-                halo,
                 options,
                 drag.as_ref(),
-                wide_mode,
+                halo,
+                halo_plan,
+                wide_plan.as_ref(),
+                wide_degraded,
                 !unverified_halo,
-            ) {
-                Ok(stats) => stats,
-                Err(e) if e.code == ErrorCode::Limit && wide_plan.is_some() => {
-                    let fallback_halo = self.degraded_wide_halo(Some(WideRefusal::CacheOnly));
-                    self.wide_refused = Some(WideRefused {
-                        generation: self.generation,
-                        view_bits,
-                        size: (width, height),
-                        level: WideRefusal::CacheOnly,
-                    });
-                    self.halo_cache = Some(HaloCache {
-                        generation: self.generation,
-                        view_bits,
-                        size: (width, height),
-                        halo: fallback_halo,
-                        wide: false,
-                        wide_degraded: true,
-                    });
-                    self.wide_plan_cache = None;
-                    wide_plan = None;
-                    let mut res = self.gpu.as_mut().expect("GPU attached").render(
-                        &self.store,
-                        &frame,
-                        background,
-                        self.generation,
-                        fallback_halo,
-                        options,
-                        drag.as_ref(),
-                        crate::gpu::WideTileMode::Degraded,
-                        !unverified_halo,
-                    );
-                    if fallback_halo > 0 && res.as_ref().is_err_and(|err| err.code == ErrorCode::Limit) {
-                        self.wide_refused = Some(WideRefused {
-                            generation: self.generation,
-                            view_bits,
-                            size: (width, height),
-                            level: WideRefusal::DegradedHalo,
-                        });
-                        self.halo_cache = Some(HaloCache {
-                            generation: self.generation,
-                            view_bits,
-                            size: (width, height),
-                            halo: 0,
-                            wide: false,
-                            wide_degraded: true,
-                        });
-                        res = self.gpu.as_mut().expect("GPU attached").render(
-                            &self.store,
-                            &frame,
-                            background,
-                            self.generation,
-                            0,
-                            options,
-                            drag.as_ref(),
-                            crate::gpu::WideTileMode::Degraded,
-                            !unverified_halo,
-                        );
-                    }
-                    match res {
-                        Ok(stats) => stats,
-                        Err(e2) if e2.code == ErrorCode::Limit => {
-                            self.wide_refused = Some(WideRefused {
-                                generation: self.generation,
-                                view_bits,
-                                size: (width, height),
-                                level: WideRefusal::All,
-                            });
-                            self.halo_cache = None;
-                            let gpu = self.gpu.as_mut().expect("GPU attached");
-                            if sliced {
-                                gpu.render_whole_sliced(
-                                    &self.store,
-                                    &frame,
-                                    background,
-                                    self.generation,
-                                    halo_plan.take(),
-                                    options.budget_ms,
-                                )?
-                            } else {
-                                gpu.render_whole(
-                                    &self.store,
-                                    &frame,
-                                    background,
-                                    self.generation,
-                                    options.moving,
-                                    None,
-                                    halo_plan.as_ref(),
-                                    None,
-                                )?
-                            }
-                        }
-                        Err(e2) => return Err(e2),
-                    }
-                }
-                Err(e) if e.code == ErrorCode::Limit && wide_degraded => {
-                    let retry_zero = if halo > 0 {
-                        self.wide_refused = Some(WideRefused {
-                            generation: self.generation,
-                            view_bits,
-                            size: (width, height),
-                            level: WideRefusal::DegradedHalo,
-                        });
-                        self.halo_cache = Some(HaloCache {
-                            generation: self.generation,
-                            view_bits,
-                            size: (width, height),
-                            halo: 0,
-                            wide: false,
-                            wide_degraded: true,
-                        });
-                        Some(self.gpu.as_mut().expect("GPU attached").render(
-                            &self.store,
-                            &frame,
-                            background,
-                            self.generation,
-                            0,
-                            options,
-                            drag.as_ref(),
-                            crate::gpu::WideTileMode::Degraded,
-                            !unverified_halo,
-                        ))
-                    } else {
-                        None
-                    };
-                    match retry_zero {
-                        Some(Ok(stats)) => stats,
-                        Some(Err(e2)) if e2.code != ErrorCode::Limit => return Err(e2),
-                        _ => {
-                            self.wide_refused = Some(WideRefused {
-                                generation: self.generation,
-                                view_bits,
-                                size: (width, height),
-                                level: WideRefusal::All,
-                            });
-                            self.halo_cache = None;
-                            let gpu = self.gpu.as_mut().expect("GPU attached");
-                            if sliced {
-                                gpu.render_whole_sliced(
-                                    &self.store,
-                                    &frame,
-                                    background,
-                                    self.generation,
-                                    halo_plan.take(),
-                                    options.budget_ms,
-                                )?
-                            } else {
-                                gpu.render_whole(
-                                    &self.store,
-                                    &frame,
-                                    background,
-                                    self.generation,
-                                    options.moving,
-                                    None,
-                                    halo_plan.as_ref(),
-                                    None,
-                                )?
-                            }
-                        }
-                    }
-                }
-                // Apron tiles too large for this GPU's memory: the view settles on the reduced
-                // halo frame (not exact) and stops trying aprons until it changes.
-                Err(e)
-                    if e.code == ErrorCode::Limit
-                        && i64::from(halo) > i64::from(self.store.limits.halo)
-                        && halo_plan.is_some() =>
-                {
-                    self.apron_refused = Some(HaloCache {
-                        generation: self.generation,
-                        view_bits: view.as_coeffs().map(f64::to_bits),
-                        size: (width, height),
-                        halo,
-                        wide: false,
-                        wide_degraded: false,
-                    });
-                    self.halo_cache = None;
-                    let gpu = self.gpu.as_mut().expect("GPU attached");
-                    if sliced {
-                        gpu.render_whole_sliced(
-                            &self.store,
-                            &frame,
-                            background,
-                            self.generation,
-                            halo_plan.take(),
-                            options.budget_ms,
-                        )?
-                    } else {
-                        gpu.render_whole(
-                            &self.store,
-                            &frame,
-                            background,
-                            self.generation,
-                            options.moving,
-                            None,
-                            halo_plan.as_ref(),
-                            None,
-                        )?
-                    }
-                }
-                Err(e) => return Err(e),
-            }
+            )?
         } else if composite_only || (options.moving && options.budget_ms > 0.0) {
             // Moving and composite-only frames stay on coarse tiles within the frame budget. A
             // tile that hits a backend limit (an oversized glass chunk at 25,600%, say) makes
@@ -2196,28 +2035,9 @@ impl Engine {
                 crate::gpu::WideTileMode::None,
                 false,
             )?
-        } else if sliced {
-            gpu.render_whole_sliced(
-                &self.store,
-                &frame,
-                background,
-                self.generation,
-                halo_plan.take(),
-                options.budget_ms,
-            )?
         } else {
-            gpu.render_whole(
-                &self.store,
-                &frame,
-                background,
-                self.generation,
-                options.moving,
-                None,
-                halo_plan.as_ref(),
-                None,
-            )?
+            self.render_gpu_fallback(&frame, background, options, halo_plan)?
         };
-        let _ = wide_plan;
         // A cached halo may describe an earlier camera. Validate the current one before
         // calling the frame exact, even if all its tiles are already at the current scale.
         // (A reduced reader-halo frame shown again was drawn for this camera.)
@@ -2236,6 +2056,91 @@ impl Engine {
             stats.exact = false;
         }
         Ok(stats)
+    }
+
+    #[cfg(feature = "gpu-common")]
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn render_gpu_tiles(
+        &mut self,
+        frame: &Frame,
+        background: [f32; 4],
+        options: TiledOptions,
+        drag: Option<&DragFrame>,
+        mut halo: i32,
+        plan: Option<crate::halo::ViewportHaloPlan>,
+        mut wide_plan: Option<&crate::halo::WideBlurPlan>,
+        mut degraded: bool,
+        verified: bool,
+    ) -> Result<DrawStats> {
+        let size = (u32::from(frame.width), u32::from(frame.height));
+        loop {
+            let mode = crate::gpu::WideTileMode::for_plan(wide_plan, degraded);
+            let result = self.gpu.as_mut().expect("GPU attached").render(
+                &self.store,
+                frame,
+                background,
+                self.generation,
+                halo,
+                options,
+                drag,
+                mode,
+                verified,
+            );
+            match result {
+                Err(e) if e.code == ErrorCode::Limit && (wide_plan.is_some() || degraded) => {
+                    let next = self.refuse_wide_tiles(frame.view, size, halo, wide_plan.is_some());
+                    let Some(next) = next else { break };
+                    halo = next;
+                    wide_plan = None;
+                    degraded = true;
+                }
+                Err(e)
+                    if e.code == ErrorCode::Limit
+                        && i64::from(halo) > i64::from(self.store.limits.halo)
+                        && plan.is_some() =>
+                {
+                    self.apron_refused = Some(HaloCache {
+                        generation: self.generation,
+                        view_bits: frame.view.as_coeffs().map(f64::to_bits),
+                        size,
+                        halo,
+                        wide: false,
+                        wide_degraded: false,
+                    });
+                    self.halo_cache = None;
+                    break;
+                }
+                result => return result,
+            }
+        }
+        self.render_gpu_fallback(frame, background, options, plan)
+    }
+
+    #[cfg(feature = "gpu-common")]
+    #[inline(never)]
+    fn render_gpu_fallback(
+        &mut self,
+        frame: &Frame,
+        background: [f32; 4],
+        options: TiledOptions,
+        plan: Option<crate::halo::ViewportHaloPlan>,
+    ) -> Result<DrawStats> {
+        let gpu = self.gpu.as_mut().expect("GPU attached");
+        if !options.moving && options.budget_ms > 0.0 {
+            gpu.render_whole_sliced(&self.store, frame, background, self.generation, plan, options.budget_ms)
+        } else {
+            gpu.render_whole(
+                &self.store,
+                frame,
+                background,
+                self.generation,
+                options.moving,
+                None,
+                plan.as_ref(),
+                None,
+            )
+        }
     }
 
     #[cfg(feature = "compute")]
@@ -3617,92 +3522,51 @@ impl Engine {
                                 (f64::from(clip_dev[2]) - shift_x) as f32,
                                 (f64::from(clip_dev[3]) - shift_y) as f32,
                             ];
-                            let l = clip_grid[0].floor() as i32;
-                            let t_edge = clip_grid[1].floor() as i32;
-                            let r_edge = clip_grid[2].ceil() as i32;
-                            let b_edge = clip_grid[3].ceil() as i32;
-                            let mut rx0 = (r_raw.x0.floor() as i64 - frame_origin.0)
-                                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-                            let mut ry0 = (r_raw.y0.floor() as i64 - frame_origin.1)
-                                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-                            let mut rx1 = (r_raw.x1.ceil() as i64 - frame_origin.0)
-                                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-                            let mut ry1 = (r_raw.y1.ceil() as i64 - frame_origin.1)
-                                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-                            // Skip any clip edge overlapped by an earlier backdrop writer:
-                            // strip capture skips earlier blurs, so raw edge pixels would be stale.
-                            let vy0 = r_raw.y0.max(f64::from(clip_dev[1]));
-                            let vy1 = r_raw.y1.min(f64::from(clip_dev[3]));
-                            let vx0 = r_raw.x0.max(f64::from(clip_dev[0]));
-                            let vx1 = r_raw.x1.min(f64::from(clip_dev[2]));
-                            let edge_dirty = |band: Rect| {
-                                band.width() > 0.0
-                                    && band.height() > 0.0
-                                    && nodes[..i].iter().any(|prev| {
-                                        matches!(
-                                            prev.kind,
-                                            ReaderKind::UniformBlur { .. } | ReaderKind::ProgressiveBlur { .. }
-                                        ) && overlaps(prev.paint, band)
-                                    })
+                            let [l, t, r, b] = clip_grid;
+                            let edges = [l.floor() as i32, t.floor() as i32, r.ceil() as i32, b.ceil() as i32];
+                            let grid = |v: f64, origin: i64| {
+                                (v as i64 - origin).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
                             };
-                            if l > rx0
-                                && l < rx1
-                                && edge_dirty(Rect::new(
-                                    f64::from(clip_dev[0]) - 2.0,
-                                    vy0,
-                                    f64::from(clip_dev[0]) + 2.0,
-                                    vy1,
-                                ))
-                            {
-                                rx0 = rx0.max(l);
+                            let mut reach = [
+                                grid(r_raw.x0.floor(), frame_origin.0),
+                                grid(r_raw.y0.floor(), frame_origin.1),
+                                grid(r_raw.x1.ceil(), frame_origin.0),
+                                grid(r_raw.y1.ceil(), frame_origin.1),
+                            ];
+                            // Earlier blurs are skipped in capture. Never sample a strip where
+                            // one wrote colour to this edge.
+                            let rect = r_raw.intersect(Rect::new(f64::from(clip_dev[0]), f64::from(clip_dev[1]), f64::from(clip_dev[2]), f64::from(clip_dev[3])));
+                            for (side, edge) in edges.into_iter().enumerate() {
+                                let axis = side % 2;
+                                if edge <= reach[axis] || edge >= reach[axis + 2] {
+                                    continue;
+                                }
+                                let p = f64::from(clip_dev[side]);
+                                let band = if axis == 0 {
+                                    Rect::new(p - 2.0, rect.y0, p + 2.0, rect.y1)
+                                } else {
+                                    Rect::new(rect.x0, p - 2.0, rect.x1, p + 2.0)
+                                };
+                                if band.width() > 0.0 && band.height() > 0.0
+                                    && nodes[..i].iter().any(|prev| {
+                                        matches!(prev.kind, ReaderKind::UniformBlur { .. } | ReaderKind::ProgressiveBlur { .. })
+                                            && overlaps(prev.paint, band)
+                                    })
+                                {
+                                    reach[side] = edge;
+                                }
                             }
-                            if r_edge > rx0
-                                && r_edge < rx1
-                                && edge_dirty(Rect::new(
-                                    f64::from(clip_dev[2]) - 2.0,
-                                    vy0,
-                                    f64::from(clip_dev[2]) + 2.0,
-                                    vy1,
-                                ))
+                            let [x0, y0, x1, y1] = reach;
+                            if edges[2] > edges[0] && edges[3] > edges[1] && x1 > x0 && y1 > y0
+                                && edges.into_iter().enumerate().any(|(side, edge)| {
+                                    let axis = side % 2;
+                                    edge > reach[axis] && edge < reach[axis + 2]
+                                })
                             {
-                                rx1 = rx1.min(r_edge);
-                            }
-                            if t_edge > ry0
-                                && t_edge < ry1
-                                && edge_dirty(Rect::new(
-                                    vx0,
-                                    f64::from(clip_dev[1]) - 2.0,
-                                    vx1,
-                                    f64::from(clip_dev[1]) + 2.0,
-                                ))
-                            {
-                                ry0 = ry0.max(t_edge);
-                            }
-                            if b_edge > ry0
-                                && b_edge < ry1
-                                && edge_dirty(Rect::new(
-                                    vx0,
-                                    f64::from(clip_dev[3]) - 2.0,
-                                    vx1,
-                                    f64::from(clip_dev[3]) + 2.0,
-                                ))
-                            {
-                                ry1 = ry1.min(b_edge);
-                            }
-                            let any_edge = (l > rx0 && l < rx1)
-                                || (r_edge > rx0 && r_edge < rx1)
-                                || (t_edge > ry0 && t_edge < ry1)
-                                || (b_edge > ry0 && b_edge < ry1);
-                            if any_edge && r_edge > l && b_edge > t_edge && rx1 > rx0 && ry1 > ry0 {
                                 wide_clamp_clips.push(crate::halo::HaloClampClip {
                                     reader_key: node.key,
                                     clip_dev: clip_grid,
-                                    reach_rect: IRect {
-                                        x0: rx0,
-                                        y0: ry0,
-                                        x1: rx1,
-                                        y1: ry1,
-                                    },
+                                    reach_rect: IRect { x0, y0, x1, y1 },
                                 });
                             }
                         }
@@ -3759,7 +3623,7 @@ impl Engine {
                     return WideBlurCandidate::None;
                 }
                 if cap_px > wlim.mem_pixels {
-                    return WideBlurCandidate::MemoryLimited;
+                    return WideBlurCandidate::MemoryLimited(cap_px);
                 }
                 let (Ok(x0), Ok(y0), Ok(x1), Ok(y1)) = (
                     i32::try_from(cx0),
@@ -5285,7 +5149,7 @@ mod halo_plan_tests {
             Some(tight_limits),
         );
         assert!(
-            matches!(tight_wide, WideBlurCandidate::MemoryLimited),
+            matches!(tight_wide, WideBlurCandidate::MemoryLimited(_)),
             "tight memory limit should return MemoryLimited"
         );
 

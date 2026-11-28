@@ -261,7 +261,7 @@ const MOVING_PASSES: u32 = 48;
 /// enough that the CPU and GPU overlap, few enough that the next input waits on little.
 const IDLE_IN_FLIGHT: u64 = 2;
 /// Tiles of a frame no slot can hold (`Plan::direct`) drawn, rough, in one moving frame.
-const DIRECT_MOVING_TILES: usize = 2;
+const DIRECT_MOVING_TILES: usize = 4;
 /// The slice a composite-only call at rest spends on a frame no slot can hold (`DirectSlices`):
 /// the editor's own budget at rest.
 const DIRECT_SLICE_MS: f64 = 8.0;
@@ -303,26 +303,12 @@ struct DirectSlices {
     resting: u32,
 }
 
-/// How far `key`'s tile lies from the middle of a frame of `size` whose tile grid starts at
-/// `origin` (frame pixels).
-fn from_middle(key: &TileKey, origin: (i64, i64), size: (u32, u32)) -> f64 {
-    let t = f64::from(TILE);
-    let x = f64::from(key.i) * t + origin.0 as f64 + t / 2.0 - f64::from(size.0) / 2.0;
-    let y = f64::from(key.j) * t + origin.1 as f64 + t / 2.0 - f64::from(size.1) / 2.0;
-    x.hypot(y)
+/// Rough tiles still needed where a moving view has no pixels to carry forward.
+struct DirectMotion {
+    pending: Vec<TileKey>,
+    covered: IRect,
 }
 
-/// `jobs`, nearest the frame's middle first.
-fn nearest_middle(jobs: &mut [crate::tiles::Job], origin: (i64, i64), size: (u32, u32)) {
-    let (cx, cy) = (f64::from(size.0) / 2.0, f64::from(size.1) / 2.0);
-    let t = f64::from(TILE);
-    let away = |j: &crate::tiles::Job| {
-        let x = f64::from(j.key.i) * t + origin.0 as f64 + t / 2.0 - cx;
-        let y = f64::from(j.key.j) * t + origin.1 as f64 + t / 2.0 - cy;
-        x.hypot(y)
-    };
-    jobs.sort_by(|a, b| away(a).total_cmp(&away(b)));
-}
 /// How long the camera stays still before the time between frames draws the overview's refined
 /// tiles again (`TileCache::refine_overview`): they still stand in, and a big one's GPU work
 /// submitted just before a gesture would hold that gesture's first frames.
@@ -726,6 +712,7 @@ impl Compositor {
 enum TileTarget {
     Slot(u32),
     Scratch,
+    ScratchExcept(IRect),
     ScratchOnly,
 }
 
@@ -1228,23 +1215,12 @@ struct HaloClampStrip {
     strip_divisor: i32,
 }
 
-struct HaloClampStripSet {
-    left: Option<HaloClampStrip>,
-    right: Option<HaloClampStrip>,
-    top: Option<HaloClampStrip>,
-    bottom: Option<HaloClampStrip>,
-}
+#[derive(Default)]
+struct HaloClampStripSet([Option<HaloClampStrip>; 4]);
 
 impl HaloClampStripSet {
-    fn is_empty(&self) -> bool {
-        self.left.is_none() && self.right.is_none() && self.top.is_none() && self.bottom.is_none()
-    }
-
     fn into_patches(self) -> impl Iterator<Item = HaloPatch> {
-        [self.left, self.right, self.top, self.bottom]
-            .into_iter()
-            .flatten()
-            .map(|s| s.patch)
+        self.0.into_iter().flatten().map(|s| s.patch)
     }
 }
 
@@ -1311,6 +1287,9 @@ const SOFTWARE_HALO_RENDER_MAX_PIXELS: usize = 4_200_000;
 const HARDWARE_HALO_STEADY_FAR_PIXELS: usize = 4_200_000;
 const HARDWARE_HALO_STEADY_MID_PIXELS: usize = 2_200_000;
 const SOFTWARE_HALO_STEADY_PIXELS: usize = 1_650_000;
+// Colour and depth, reader planes, blur buffers, and retained outputs. The clipped
+// wide-blur budget probe peaks at 37 to 40 B/px on successful walks.
+pub(crate) const WIDE_BLUR_BYTES_PER_PIXEL: usize = 40;
 const WIDE_BLUR_MAX_SIDE_HW: u32 = 3072;
 const WIDE_BLUR_MAX_PIXELS_HW: usize = 4_200_000;
 const WIDE_BLUR_MAX_SIDE_SW: u32 = 2560;
@@ -1327,42 +1306,41 @@ pub enum WideTileMode<'a> {
     Degraded,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WideStripSide {
-    Left,
-    Right,
-    Top,
-    Bottom,
+impl<'a> WideTileMode<'a> {
+    pub fn for_plan(plan: Option<&'a halo::WideBlurPlan>, degraded: bool) -> Self {
+        match plan {
+            Some(plan) => Self::Cache(plan),
+            None if degraded => Self::Degraded,
+            None => Self::None,
+        }
+    }
 }
 
-struct WideStripJob {
+struct ClampStripJob {
     reader_key: (u32, usize),
-    side: WideStripSide,
-    vertical: bool,
-    ex0: i32,
-    ey0: i32,
-    sw: u32,
-    sh: u32,
-    d_strip: i32,
-    straddle_frame: i32,
+    side: usize,
+    short_start: i32,
+    long_start: i32,
+    long_end: i32,
+    short_len: u32,
+    long_len: u32,
+    divisor: i32,
+    straddle: i32,
+    offset: i32,
     clamp_weight: f32,
     samples_per_texel: u32,
-    short_start_dev: i32,
-    long_start_dev: i32,
+}
+
+impl ClampStripJob {
+    fn vertical(&self) -> bool {
+        self.side < 2
+    }
 }
 
 struct CachedWideStrip {
     reader_key: (u32, usize),
-    side: WideStripSide,
-    short_start_dev: i32,
-    short_len: u32,
-    long_start_dev: i32,
-    long_end_dev: i32,
-    strip_divisor: i32,
-    straddle_dev: i32,
-    clamp_weight: f32,
-    samples_per_texel: u32,
-    patch: HaloPatch,
+    side: usize,
+    strip: HaloClampStrip,
 }
 
 /// Captured world-grid clamp edge strips kept across wide-blur rebuilds (such as pans) while
@@ -1391,6 +1369,7 @@ struct WideBlurCache {
 }
 
 impl WideBlurCache {
+    #[inline(never)]
     fn covers(&self, plan: &halo::WideBlurPlan, inputs: DrawInputs) -> bool {
         self.inputs == inputs
             && self.level == plan.level
@@ -1429,7 +1408,8 @@ struct WideBlurBuild {
     inputs: DrawInputs,
     background: [f32; 4],
     initialized: bool,
-    pending_strips: Vec<WideStripJob>,
+    retried: bool,
+    pending_strips: Vec<ClampStripJob>,
     failed_strip_readers: Vec<(u32, usize)>,
     pass: Option<Box<WholePass>>,
 }
@@ -1441,6 +1421,7 @@ impl WideBlurBuild {
             inputs,
             background,
             initialized: false,
+            retried: false,
             pending_strips: Vec::new(),
             failed_strip_readers: Vec::new(),
             pass: None,
@@ -1847,6 +1828,8 @@ pub struct Gpu {
     rough: bool,
     /// An exact frame no slot can hold, part drawn at rest (`DirectSlices`).
     direct_slices: Option<DirectSlices>,
+    /// Visible direct tiles still awaiting a rough draw for the current moving view.
+    direct_motion: Option<DirectMotion>,
     /// When the camera last moved or changed (`note_input`), and the view and size it changed to.
     last_input_ms: f64,
     input_view: Option<([u64; 6], (u32, u32))>,
@@ -2064,7 +2047,7 @@ impl Drop for Gpu {
         }
         if let Some(strips) = self.wide_strip_cache.take() {
             for e in strips.entries {
-                e.patch.texture.destroy();
+                e.strip.patch.texture.destroy();
             }
         }
         if let Some(halo) = self.reader_halo.take() {
@@ -2802,6 +2785,7 @@ impl Gpu {
             motion_starved: crate::pacing::Starvation::default(),
             rough: false,
             direct_slices: None,
+            direct_motion: None,
             last_input_ms: 0.0,
             input_view: None,
             overview_page: None,
@@ -5684,14 +5668,15 @@ impl Gpu {
     }
 
     /// Side and pixel limits for a world-grid `d = 2` wide-blur capture (`WideBlurPlan`),
-    /// separating adapter limits from available GPU memory (`28 B/px`).
+    /// separating adapter limits from the memory available after reclaiming idle tile pages.
     pub fn wide_blur_limits(&self, generation: u64, level: Option<crate::tiles::Level>) -> halo::WideBlurLimits {
         let (max_side, adapter_pixels) = if self.fallback_adapter {
             (self.max_texture_2d.min(WIDE_BLUR_MAX_SIDE_SW), WIDE_BLUR_MAX_PIXELS_SW)
         } else {
             (self.max_texture_2d.min(WIDE_BLUR_MAX_SIDE_HW), WIDE_BLUR_MAX_PIXELS_HW)
         };
-        let (cache_bytes, ready_pixels) = match self.wide_blur.as_ref() {
+        let cap_pixels = |cap: IRect| ((cap.x1 - cap.x0) as usize / 2) * ((cap.y1 - cap.y0) as usize / 2);
+        let (cache_bytes, reserved_pixels) = match self.wide_blur.as_ref() {
             Some(WideBlurState::Ready(c)) => {
                 let bytes: usize = c
                     .blurred
@@ -5700,12 +5685,14 @@ impl Gpu {
                     .map(|(_, p)| Self::frame_bytes(p.texture.width(), p.texture.height()))
                     .sum();
                 let px = if c.inputs.generation == generation && level == Some(c.level) {
-                    (((c.cap_grid.x1 - c.cap_grid.x0) / 2).max(1) as usize)
-                        .saturating_mul(((c.cap_grid.y1 - c.cap_grid.y0) / 2).max(1) as usize)
+                    cap_pixels(c.cap_grid)
                 } else {
                     0
                 };
                 (bytes, px)
+            }
+            Some(WideBlurState::Building(b)) if b.inputs.generation == generation && level == Some(b.plan.level) => {
+                (0, cap_pixels(b.plan.cap_grid))
             }
             _ => (0, 0),
         };
@@ -5720,7 +5707,7 @@ impl Gpu {
             .map_or(0, |c| {
                 c.entries
                     .iter()
-                    .map(|e| Self::frame_bytes(e.patch.texture.width(), e.patch.texture.height()))
+                    .map(|e| Self::frame_bytes(e.strip.patch.texture.width(), e.strip.patch.texture.height()))
                     .sum()
             });
         let halo_planes_bytes: usize = self
@@ -5751,11 +5738,10 @@ impl Gpu {
             + self.scratches[FAR_HALO_SCRATCH_SLOT]
                 .as_ref()
                 .map_or(0, |s| (s.width as usize) * (s.height as usize) * 8);
-        let held = self.bytes().saturating_sub(self.pool_bytes) + self.readbacks.bytes.get();
+        let held = self.bytes_beside_tiles().saturating_sub(self.pool_bytes) + self.readbacks.bytes.get();
         let room = self.budget.saturating_sub(held.saturating_sub(freed));
-        // An already-ready cache for this generation and level requires no rebuild allocation
-        // while it covers the view, so never discard it on re-plan because tiles grew into budget.
-        let mem_pixels = adapter_pixels.min((room / 28).max(ready_pixels));
+        // A ready or in-progress capture already has storage for this generation and level.
+        let mem_pixels = (room / WIDE_BLUR_BYTES_PER_PIXEL).max(reserved_pixels);
         halo::WideBlurLimits {
             max_side,
             mem_pixels,
@@ -5905,13 +5891,11 @@ impl Gpu {
         }
         let mut scales: Vec<f64> = self.tiles.levels().iter().map(|(_, l)| l.scale).collect();
         scales.extend(self.last.map(|l| l.view.as_coeffs()[0]));
-        if let Some(wb) = self.wide_blur.as_ref() {
-            let s = match wb {
-                WideBlurState::Building(b) => b.plan.level.scale * 0.5,
-                WideBlurState::Ready(c) => c.level.scale * 0.5,
-            };
-            scales.push(s);
+        if let Some(scale) = self.wide_blur_scale() {
+            scales.push(scale);
+            scales.push(scale * 0.5);
         }
+        scales.extend(self.wide_strip_cache.as_ref().map(|c| c.level.scale));
         Some(scales)
     }
 
@@ -6427,6 +6411,7 @@ impl Gpu {
         &mut self,
         copy: Option<(bool, usize, (u32, u32), CoarseTile)>,
         flush_why: u8,
+        covered: Option<IRect>,
     ) -> Result<ActiveDraw> {
         self.flush_why = flush_why;
         if let Err(e) = self.flush_scene_gpu(true) {
@@ -6448,7 +6433,47 @@ impl Gpu {
                 } else {
                     &self.frames[idx].texture
                 };
-                copy_rect(&mut encoder, source, destination, src_origin, (x0, y0), (tw, th));
+                let rect = IRect {
+                    x0: x0 as i32,
+                    y0: y0 as i32,
+                    x1: (x0 + tw) as i32,
+                    y1: (y0 + th) as i32,
+                };
+                if let Some(cut) = covered.map(|r| r.intersect(rect)).filter(|r| !r.is_empty()) {
+                    // Top and bottom span the full tile. The sides fill the space between.
+                    for part in [
+                        IRect { y1: cut.y0, ..rect },
+                        IRect { y0: cut.y1, ..rect },
+                        IRect {
+                            x1: cut.x0,
+                            y0: cut.y0,
+                            y1: cut.y1,
+                            ..rect
+                        },
+                        IRect {
+                            x0: cut.x1,
+                            y0: cut.y0,
+                            y1: cut.y1,
+                            ..rect
+                        },
+                    ] {
+                        if !part.is_empty() {
+                            copy_rect(
+                                &mut encoder,
+                                source,
+                                destination,
+                                (
+                                    src_origin.0 + (part.x0 - rect.x0) as u32,
+                                    src_origin.1 + (part.y0 - rect.y0) as u32,
+                                ),
+                                (part.x0 as u32, part.y0 as u32),
+                                part.size(),
+                            );
+                        }
+                    }
+                } else {
+                    copy_rect(&mut encoder, source, destination, src_origin, (x0, y0), (tw, th));
+                }
             }
             self.stash_encoder(encoder);
         }
@@ -6833,25 +6858,25 @@ impl Gpu {
         result
     }
 
-    /// Renders one 1x-perpendicular clamp edge strip into `HaloPatch`. Propagates `DeviceLost`;
-    /// non-fatal errors (such as memory limits) recycle any partial capture and return `Ok(None)`
-    /// so the caller can count the fallback as reduced.
-    #[allow(clippy::too_many_arguments)]
+    /// Renders a clamp strip at 1x perpendicular to the edge. A failed capture is counted
+    /// as reduced by its caller. Device loss still propagates.
+    #[inline(never)]
     fn render_clamp_strip(
         &mut self,
         store: &Store,
         frame_view: Affine,
         background: [f32; 4],
         generation: u64,
-        vertical: bool,
-        ex0: i32,
-        ey0: i32,
-        sw: u32,
-        sh: u32,
-        d_strip: i32,
-        reader_key: (u32, usize),
-    ) -> Result<Option<HaloPatch>> {
-        if sw == 0 || sh == 0 || sw > u32::from(u16::MAX) || sh > u32::from(u16::MAX) {
+        job: &ClampStripJob,
+    ) -> Result<Option<HaloClampStrip>> {
+        let vertical = job.vertical();
+        let (ex0, ey0, sw, sh) = if vertical {
+            (job.short_start, job.long_start, job.short_len, job.long_len)
+        } else {
+            (job.long_start, job.short_start, job.long_len, job.short_len)
+        };
+        let d_strip = job.divisor;
+        if sw > u32::from(u16::MAX) || sh > u32::from(u16::MAX) {
             return Ok(None);
         }
         // Keep the perpendicular (short) axis at 1x device-pixel resolution so the 1-pixel
@@ -6876,14 +6901,24 @@ impl Gpu {
         };
         for attempt in 0..2 {
             self.reader_halo.as_mut().expect("reader halo").strip_capture = Some(HaloStripCapture {
-                reader_key,
+                reader_key: job.reader_key,
                 size: (sw, sh),
                 captured: None,
             });
             let res = self.draw_whole_pass(store, &strip_frame, background, generation, false, None, None);
             let cap = self.reader_halo.as_mut().expect("reader halo").strip_capture.take();
             match res {
-                Ok(_) => return Ok(cap.and_then(|c| c.captured)),
+                Ok(_) => {
+                    return Ok(cap.and_then(|c| c.captured).map(|patch| HaloClampStrip {
+                        patch,
+                        straddle_frame: job.straddle + job.offset,
+                        clamp_weight: job.clamp_weight,
+                        samples_per_texel: job.samples_per_texel,
+                        short_start_dev: job.short_start,
+                        long_start_dev: job.long_start,
+                        strip_divisor: job.divisor,
+                    }));
+                }
                 Err(e) => {
                     if let Some(patch) = cap.and_then(|c| c.captured) {
                         self.recycle_halo_prefix(patch);
@@ -6893,17 +6928,7 @@ impl Gpu {
                     }
                     if attempt == 0 && e.code == ErrorCode::Limit {
                         self.drop_overview_page();
-                        self.trim_pools(0);
-                        if self.active.is_none()
-                            && let Some(old) = self.scratches[1].take()
-                        {
-                            self.bytes -= Self::frame_bytes(old.width, old.height) * 2;
-                            old.texture.destroy();
-                        }
-                        self.readers.evict_frame_scratch();
-                        self.readers.drop_glass_mask_atlas();
-                        self.readers.flush_retired();
-                        self.blur.clear();
+                        self.trim_transient();
                         continue;
                     }
                     return Ok(None);
@@ -6913,10 +6938,71 @@ impl Gpu {
         Ok(None)
     }
 
-    /// Captures exact device-aligned edge strips for unfilled `EdgeMode::Clamp` clip frames
-    /// before a reduced halo tier runs its blur passes. Returns the number of requested strips
-    /// that failed to capture (counted as reduced effects).
+    /// Plans clamp strips for both the viewport halo tiers and the world-grid wide blur.
+    /// Group by orientation so consecutive draws can reuse the same scratch target.
+    #[inline(never)]
+    fn plan_clamp_strips(&self, clips: &[halo::HaloClampClip], divisor: i32, offset: (i32, i32)) -> Vec<ClampStripJob> {
+        let mut jobs = Vec::new();
+        if divisor <= 1 {
+            return jobs;
+        }
+        let max_side = self.max_texture_2d.min(4096);
+        for vertical in [false, true] {
+            for clip in clips {
+                let [l, t, r, b] = clip.clip_dev;
+                let l = l.floor() as i32;
+                let t = t.floor() as i32;
+                let r = r.ceil() as i32;
+                let b = b.ceil() as i32;
+                let reach = clip.reach_rect;
+                let (lo, hi, reach_lo, reach_hi, long_start, long_end, side, offset) = if vertical {
+                    (l, r, reach.x0, reach.x1, reach.y0.max(t), reach.y1.min(b), 0, offset.0)
+                } else {
+                    (t, b, reach.y0, reach.y1, reach.x0.max(l), reach.x1.min(r), 2, offset.1)
+                };
+                if hi <= lo || long_end <= long_start {
+                    continue;
+                }
+                let span = (long_end - long_start) as u32;
+                let d_strip = span.div_ceil(max_side).next_power_of_two().min(divisor as u32);
+                let long_len = span.div_ceil(d_strip);
+                let samples_per_texel = divisor as u32 / d_strip;
+                for (edge, high) in [(lo, false), (hi, true)] {
+                    if edge <= reach_lo || edge >= reach_hi {
+                        continue;
+                    }
+                    let straddle = (edge - i32::from(high)).div_euclid(divisor);
+                    let start = straddle * divisor;
+                    let end = start + divisor;
+                    let (short_start, short_len, weight) = if high {
+                        let first = start.max(lo);
+                        (first, edge - first, end - edge)
+                    } else {
+                        (edge, end.min(hi) - edge, edge - start)
+                    };
+                    jobs.push(ClampStripJob {
+                        reader_key: clip.reader_key,
+                        side: side + usize::from(high),
+                        short_start,
+                        long_start,
+                        long_end,
+                        short_len: short_len as u32,
+                        long_len,
+                        divisor: d_strip as i32,
+                        straddle,
+                        offset,
+                        clamp_weight: weight as f32,
+                        samples_per_texel,
+                    });
+                }
+            }
+        }
+        jobs
+    }
+
+    /// Returns the number of strips that could not be captured for this halo tier.
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn capture_clamp_strips(
         &mut self,
         store: &Store,
@@ -6924,147 +7010,15 @@ impl Gpu {
         background: [f32; 4],
         generation: u64,
         clips: &[halo::HaloClampClip],
-        render_divisor: i32,
+        divisor: i32,
         offset: (i32, i32),
     ) -> Result<u32> {
-        if clips.is_empty() || render_divisor <= 1 {
-            return Ok(0);
-        }
-        let max_strip_side = self.max_texture_2d.min(4096);
-        let mut failed = 0u32;
-
-        for clip in clips {
-            let l = clip.clip_dev[0].floor() as i32;
-            let t = clip.clip_dev[1].floor() as i32;
-            let r = clip.clip_dev[2].ceil() as i32;
-            let b = clip.clip_dev[3].ceil() as i32;
-            if r <= l || b <= t {
-                continue;
-            }
-            let reach = clip.reach_rect;
-            let mut set = HaloClampStripSet {
-                left: None,
-                right: None,
-                top: None,
-                bottom: None,
-            };
-            let capture_axis = |gpu: &mut Self,
-                                failed: &mut u32,
-                                vertical: bool,
-                                edge: i32,
-                                is_hi: bool,
-                                lo_bound: i32,
-                                hi_bound: i32,
-                                long_start: i32,
-                                long_len: u32,
-                                d_strip: i32,
-                                rpt: u32,
-                                off_axis: i32|
-             -> Result<Option<HaloClampStrip>> {
-                let t_dev = if is_hi { edge - 1 } else { edge }.div_euclid(render_divisor);
-                let (e0, span_short, weight_px) = if is_hi {
-                    let start = (t_dev * render_divisor).max(lo_bound);
-                    let s_px = (edge - start).max(1) as u32;
-                    (edge - s_px as i32, s_px, (t_dev + 1) * render_divisor - edge)
-                } else {
-                    let end = ((t_dev + 1) * render_divisor).min(hi_bound);
-                    let s_px = (end - edge).max(1) as u32;
-                    (edge, s_px, edge - t_dev * render_divisor)
-                };
-                let (ex0, ey0, sw, sh) = if vertical {
-                    (e0, long_start, span_short, long_len)
-                } else {
-                    (long_start, e0, long_len, span_short)
-                };
-                match gpu.render_clamp_strip(
-                    store,
-                    frame.view,
-                    background,
-                    generation,
-                    vertical,
-                    ex0,
-                    ey0,
-                    sw,
-                    sh,
-                    d_strip,
-                    clip.reader_key,
-                )? {
-                    Some(patch) => Ok(Some(HaloClampStrip {
-                        patch,
-                        straddle_frame: t_dev + off_axis,
-                        clamp_weight: weight_px as f32,
-                        samples_per_texel: rpt,
-                        short_start_dev: e0,
-                        long_start_dev: long_start,
-                        strip_divisor: d_strip,
-                    })),
-                    None => {
-                        *failed += 1;
-                        Ok(None)
-                    }
-                }
-            };
-            let vy0 = reach.y0.max(t);
-            let vy1 = reach.y1.min(b);
-            if vy1 > vy0 {
-                let span_y = (vy1 - vy0) as u32;
-                let d_strip = span_y
-                    .div_ceil(max_strip_side)
-                    .max(1)
-                    .next_power_of_two()
-                    .min(render_divisor as u32) as i32;
-                let sh = span_y.div_ceil(d_strip as u32).max(1);
-                let rpt = (render_divisor / d_strip).max(1) as u32;
-                if l > reach.x0 && l < reach.x1 {
-                    set.left = capture_axis(self, &mut failed, true, l, false, l, r, vy0, sh, d_strip, rpt, offset.0)?;
-                }
-                if r > reach.x0 && r < reach.x1 {
-                    set.right = capture_axis(self, &mut failed, true, r, true, l, r, vy0, sh, d_strip, rpt, offset.0)?;
-                }
-            }
-            let vx0 = reach.x0.max(l);
-            let vx1 = reach.x1.min(r);
-            if vx1 > vx0 {
-                let span_x = (vx1 - vx0) as u32;
-                let d_strip = span_x
-                    .div_ceil(max_strip_side)
-                    .max(1)
-                    .next_power_of_two()
-                    .min(render_divisor as u32) as i32;
-                let sw = span_x.div_ceil(d_strip as u32).max(1);
-                let cpt = (render_divisor / d_strip).max(1) as u32;
-                if t > reach.y0 && t < reach.y1 {
-                    set.top = capture_axis(
-                        self,
-                        &mut failed,
-                        false,
-                        t,
-                        false,
-                        t,
-                        b,
-                        vx0,
-                        sw,
-                        d_strip,
-                        cpt,
-                        offset.1,
-                    )?;
-                }
-                if b > reach.y0 && b < reach.y1 {
-                    set.bottom =
-                        capture_axis(self, &mut failed, false, b, true, t, b, vx0, sw, d_strip, cpt, offset.1)?;
-                }
-            }
-            if !set.is_empty()
-                && let Some(old) = self
-                    .reader_halo
-                    .as_mut()
-                    .expect("reader halo")
-                    .clamp_strips
-                    .insert(clip.reader_key, set)
-            {
-                for patch in old.into_patches() {
-                    self.recycle_halo_prefix(patch);
-                }
+        let mut failed = 0;
+        for job in self.plan_clamp_strips(clips, divisor, offset).into_iter().rev() {
+            if let Some(strip) = self.render_clamp_strip(store, frame.view, background, generation, &job)? {
+                self.insert_clamp_strip(&job, strip);
+            } else {
+                failed += 1;
             }
         }
         Ok(failed)
@@ -7557,7 +7511,7 @@ impl Gpu {
     fn clear_wide_strip_cache(&mut self) {
         if let Some(cache) = self.wide_strip_cache.take() {
             for entry in cache.entries {
-                self.recycle_halo_prefix(entry.patch);
+                self.recycle_halo_prefix(entry.strip.patch);
             }
         }
     }
@@ -7587,41 +7541,20 @@ impl Gpu {
         });
         let mut evicted = Vec::new();
         for (reader_key, set) in items {
-            for (side, strip_opt) in [
-                (WideStripSide::Left, set.left),
-                (WideStripSide::Right, set.right),
-                (WideStripSide::Top, set.top),
-                (WideStripSide::Bottom, set.bottom),
-            ] {
-                let Some(strip) = strip_opt else { continue };
-                let vertical = matches!(side, WideStripSide::Left | WideStripSide::Right);
-                let (short_len, long_len, off_axis) = if vertical {
-                    (strip.patch.size.0, strip.patch.size.1, offset.0)
-                } else {
-                    (strip.patch.size.1, strip.patch.size.0, offset.1)
-                };
+            for (side, strip) in set.0.into_iter().enumerate() {
+                let Some(mut strip) = strip else { continue };
+                strip.straddle_frame -= if side < 2 { offset.0 } else { offset.1 };
                 let entry = CachedWideStrip {
                     reader_key,
                     side,
-                    short_start_dev: strip.short_start_dev,
-                    short_len,
-                    long_start_dev: strip.long_start_dev,
-                    long_end_dev: strip
-                        .long_start_dev
-                        .saturating_add((long_len as i32).saturating_mul(strip.strip_divisor)),
-                    strip_divisor: strip.strip_divisor,
-                    straddle_dev: strip.straddle_frame - off_axis,
-                    clamp_weight: strip.clamp_weight,
-                    samples_per_texel: strip.samples_per_texel,
-                    patch: strip.patch,
+                    strip,
                 };
-                if let Some(pos) = cache
+                if let Some(old) = cache
                     .entries
-                    .iter()
-                    .position(|e| e.reader_key == reader_key && e.side == side)
+                    .iter_mut()
+                    .find(|e| e.reader_key == reader_key && e.side == side)
                 {
-                    let old = std::mem::replace(&mut cache.entries[pos], entry);
-                    evicted.push(old.patch);
+                    evicted.push(std::mem::replace(old, entry).strip.patch);
                 } else {
                     cache.entries.push(entry);
                 }
@@ -7632,71 +7565,39 @@ impl Gpu {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn take_cached_wide_strip(
-        &mut self,
-        reader_key: (u32, usize),
-        side: WideStripSide,
-        short_start_dev: i32,
-        short_len: u32,
-        long_start_dev: i32,
-        long_end_dev: i32,
-        strip_divisor: i32,
-        straddle_dev: i32,
-        off_axis: i32,
-    ) -> Option<HaloClampStrip> {
+    fn take_cached_wide_strip(&mut self, job: &ClampStripJob) -> Option<HaloClampStrip> {
         let cache = self.wide_strip_cache.as_mut()?;
         let pos = cache.entries.iter().position(|e| {
-            e.reader_key == reader_key
-                && e.side == side
-                && e.short_start_dev == short_start_dev
-                && e.short_len == short_len
-                && e.strip_divisor == strip_divisor
-                && e.straddle_dev == straddle_dev
-                && e.long_start_dev <= long_start_dev
-                && e.long_end_dev >= long_end_dev
-                && (strip_divisor == 1 || (long_start_dev - e.long_start_dev).rem_euclid(strip_divisor) == 0)
+            let s = &e.strip;
+            let (w, h) = s.patch.size;
+            let (short, long) = if job.vertical() { (w, h) } else { (h, w) };
+            e.reader_key == job.reader_key
+                && e.side == job.side
+                && s.short_start_dev == job.short_start
+                && short == job.short_len
+                && s.strip_divisor == job.divisor
+                && s.straddle_frame == job.straddle
+                && s.long_start_dev <= job.long_start
+                && s.long_start_dev
+                    .saturating_add((long as i32).saturating_mul(job.divisor))
+                    >= job.long_end
+                && (job.long_start - s.long_start_dev).rem_euclid(job.divisor) == 0
         })?;
-        let e = cache.entries.swap_remove(pos);
-        Some(HaloClampStrip {
-            patch: e.patch,
-            straddle_frame: e.straddle_dev + off_axis,
-            clamp_weight: e.clamp_weight,
-            samples_per_texel: e.samples_per_texel,
-            short_start_dev: e.short_start_dev,
-            long_start_dev: e.long_start_dev,
-            strip_divisor: e.strip_divisor,
-        })
+        let mut strip = cache.entries.swap_remove(pos).strip;
+        strip.straddle_frame += job.offset;
+        Some(strip)
     }
 
-    fn insert_wide_clamp_strip(&mut self, reader_key: (u32, usize), side: WideStripSide, strip: HaloClampStrip) {
-        let strips = &mut self.reader_halo.as_mut().expect("reader halo").clamp_strips;
-        let existing = strips.0.iter_mut().find(|(k, _)| *k == reader_key).map(|(_, v)| v);
-        let replaced = if let Some(set) = existing {
-            match side {
-                WideStripSide::Left => set.left.replace(strip),
-                WideStripSide::Right => set.right.replace(strip),
-                WideStripSide::Top => set.top.replace(strip),
-                WideStripSide::Bottom => set.bottom.replace(strip),
+    fn insert_clamp_strip(&mut self, job: &ClampStripJob, strip: HaloClampStrip) {
+        let strips = &mut self.reader_halo.as_mut().expect("reader halo").clamp_strips.0;
+        if let Some((_, set)) = strips.iter_mut().find(|(k, _)| *k == job.reader_key) {
+            if let Some(old) = set.0[job.side].replace(strip) {
+                self.recycle_halo_prefix(old.patch);
             }
         } else {
-            let mut set = HaloClampStripSet {
-                left: None,
-                right: None,
-                top: None,
-                bottom: None,
-            };
-            match side {
-                WideStripSide::Left => set.left = Some(strip),
-                WideStripSide::Right => set.right = Some(strip),
-                WideStripSide::Top => set.top = Some(strip),
-                WideStripSide::Bottom => set.bottom = Some(strip),
-            }
-            strips.0.push((reader_key, set));
-            None
-        };
-        if let Some(old) = replaced {
-            self.recycle_halo_prefix(old.patch);
+            let mut set = HaloClampStripSet::default();
+            set.0[job.side] = Some(strip);
+            strips.push((job.reader_key, set));
         }
     }
 
@@ -7706,15 +7607,7 @@ impl Gpu {
                 if b.pass.take().is_some_and(|p| p.paused.is_some()) {
                     self.drop_walk();
                 }
-                if let Some(mut halo) = self.reader_halo.take() {
-                    if b.initialized {
-                        let offset = (-(b.plan.cap_grid.x0 / 2), -(b.plan.cap_grid.y0 / 2));
-                        let strips = std::mem::take(&mut halo.clamp_strips);
-                        self.stash_wide_clamp_strips(b.inputs, b.plan.level, offset, strips);
-                    }
-                    self.recycle_reader_halo(halo);
-                }
-                self.release_oversized_halo_storage();
+                self.recycle_wide_build(&b);
             }
             Some(WideBlurState::Ready(cache)) => {
                 for (_, p) in cache.blurred.into_vec() {
@@ -7723,6 +7616,40 @@ impl Gpu {
             }
             None => {}
         }
+    }
+
+    fn wide_cache_covers(&self, plan: &halo::WideBlurPlan, inputs: DrawInputs) -> bool {
+        matches!(&self.wide_blur, Some(WideBlurState::Ready(cache)) if cache.covers(plan, inputs))
+    }
+
+    #[inline(never)]
+    fn update_wide_cache(&mut self, plan: &halo::WideBlurPlan, inputs: DrawInputs) -> bool {
+        if let Some(WideBlurState::Ready(cache)) = self.wide_blur.as_mut()
+            && cache.covers(plan, inputs)
+        {
+            cache.vis_tiles_grid = plan.vis_tiles_grid;
+            cache.apron_glass_safe = plan.apron_glass_safe;
+            cache.residual_readers.clone_from(&plan.residual_readers);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Starts this plan if the previous capture was for another view or input.
+    #[inline(never)]
+    fn prepare_wide_build(&mut self, plan: &halo::WideBlurPlan, inputs: DrawInputs, background: [f32; 4]) -> bool {
+        self.abort_pending_tile();
+        if matches!(&self.wide_blur, Some(WideBlurState::Building(b)) if b.inputs == inputs && b.plan == *plan) {
+            return false;
+        }
+        self.abort_wide_blur();
+        self.wide_blur = Some(WideBlurState::Building(Box::new(WideBlurBuild::new(
+            plan.clone(),
+            inputs,
+            background,
+        ))));
+        true
     }
 
     fn abort_wide_blur_building(&mut self) {
@@ -7745,42 +7672,13 @@ impl Gpu {
         {
             self.clear_wide_strip_cache();
         }
-        // Release idle haloed-tile scratch and reader working targets before reserving wide-blur
-        // storage so edits/pans under tight budgets (e.g. 80 MiB) do not fail on stale scratch.
-        if self.active.is_none() && !self.walk_paused() {
-            if let Some(old) = self.scratches[1].take() {
-                self.bytes -= Self::frame_bytes(old.width, old.height) * 2;
-                old.texture.destroy();
-            }
-            self.readers.evict_frame_scratch();
-            self.readers.drop_glass_mask_atlas();
-            self.readers.flush_retired();
-        }
-        let halo_planes_bytes: usize = self
-            .halo_reader_planes
-            .iter()
-            .flatten()
-            .flatten()
-            .map(PlainTex::bytes)
-            .sum();
-        let freed = halo_planes_bytes
-            + self.scratches[FAR_HALO_SCRATCH_SLOT]
-                .as_ref()
-                .map_or(0, |s| (s.width as usize) * (s.height as usize) * 8);
-        let est = (cap_w as usize).saturating_mul(cap_h as usize).saturating_mul(28);
-        if let Err(e) = self.reserve_or_trim(est, freed, "wide blur capture") {
-            if e.code != ErrorCode::Limit {
-                return Err(e);
-            }
-            // Free evictable overview and scratch caches before refusing wide blur on tight budgets.
-            self.drop_overview_page();
-            self.clear_wide_strip_cache();
-            self.trim_pools(0);
-            self.readers.evict_frame_scratch();
-            self.readers.drop_glass_mask_atlas();
-            self.readers.flush_retired();
-            self.blur.clear();
-            self.reserve_or_trim(est, freed, "wide blur capture")?;
+        let est = (cap_w as usize) * (cap_h as usize) * WIDE_BLUR_BYTES_PER_PIXEL;
+        let far_bytes = self.scratches[FAR_HALO_SCRATCH_SLOT]
+            .as_ref()
+            .map_or(0, |s| Self::frame_bytes(s.width, s.height) * 2);
+        if self.reserve(est, far_bytes, "wide blur capture").is_err() {
+            self.trim_wide_memory(est);
+            self.reserve(est, 0, "wide blur capture")?;
         }
         self.reader_halo = Some(ReaderHalo {
             capture: None,
@@ -7803,172 +7701,14 @@ impl Gpu {
             clamp_strips: HaloMap::new(),
         });
         let offset = (-cap_d2_origin.0, -cap_d2_origin.1);
-        let max_strip_side = self.max_texture_2d.min(4096);
-        let render_divisor = 2i32;
         build.pending_strips.clear();
-        for clip in &plan.clamp_clips {
-            let l = clip.clip_dev[0].floor() as i32;
-            let t = clip.clip_dev[1].floor() as i32;
-            let r = clip.clip_dev[2].ceil() as i32;
-            let b = clip.clip_dev[3].ceil() as i32;
-            if r <= l || b <= t {
-                continue;
-            }
-            let reach = clip.reach_rect;
-            let mut enqueue_axis = |gpu: &mut Self,
-                                    side: WideStripSide,
-                                    vertical: bool,
-                                    edge: i32,
-                                    is_hi: bool,
-                                    lo_bound: i32,
-                                    hi_bound: i32,
-                                    long_start: i32,
-                                    long_end: i32,
-                                    long_len: u32,
-                                    d_strip: i32,
-                                    rpt: u32,
-                                    off_axis: i32| {
-                let t_dev = if is_hi { edge - 1 } else { edge }.div_euclid(render_divisor);
-                let (e0, span_short, weight_px) = if is_hi {
-                    let start = (t_dev * render_divisor).max(lo_bound);
-                    let s_px = (edge - start).max(1) as u32;
-                    (edge - s_px as i32, s_px, (t_dev + 1) * render_divisor - edge)
-                } else {
-                    let end = ((t_dev + 1) * render_divisor).min(hi_bound);
-                    let s_px = (end - edge).max(1) as u32;
-                    (edge, s_px, edge - t_dev * render_divisor)
-                };
-                if let Some(cached) = gpu.take_cached_wide_strip(
-                    clip.reader_key,
-                    side,
-                    e0,
-                    span_short,
-                    long_start,
-                    long_end,
-                    d_strip,
-                    t_dev,
-                    off_axis,
-                ) {
-                    gpu.insert_wide_clamp_strip(clip.reader_key, side, cached);
-                    return;
-                }
-                let (ex0, ey0, sw, sh) = if vertical {
-                    (e0, long_start, span_short, long_len)
-                } else {
-                    (long_start, e0, long_len, span_short)
-                };
-                build.pending_strips.push(WideStripJob {
-                    reader_key: clip.reader_key,
-                    side,
-                    vertical,
-                    ex0,
-                    ey0,
-                    sw,
-                    sh,
-                    d_strip,
-                    straddle_frame: t_dev + off_axis,
-                    clamp_weight: weight_px as f32,
-                    samples_per_texel: rpt,
-                    short_start_dev: e0,
-                    long_start_dev: long_start,
-                });
-            };
-            let vy0 = reach.y0.max(t);
-            let vy1 = reach.y1.min(b);
-            if vy1 > vy0 {
-                let span_y = (vy1 - vy0) as u32;
-                let d_strip = span_y
-                    .div_ceil(max_strip_side)
-                    .max(1)
-                    .next_power_of_two()
-                    .min(render_divisor as u32) as i32;
-                let sh = span_y.div_ceil(d_strip as u32).max(1);
-                let rpt = (render_divisor / d_strip).max(1) as u32;
-                if l > reach.x0 && l < reach.x1 {
-                    enqueue_axis(
-                        self,
-                        WideStripSide::Left,
-                        true,
-                        l,
-                        false,
-                        l,
-                        r,
-                        vy0,
-                        vy1,
-                        sh,
-                        d_strip,
-                        rpt,
-                        offset.0,
-                    );
-                }
-                if r > reach.x0 && r < reach.x1 {
-                    enqueue_axis(
-                        self,
-                        WideStripSide::Right,
-                        true,
-                        r,
-                        true,
-                        l,
-                        r,
-                        vy0,
-                        vy1,
-                        sh,
-                        d_strip,
-                        rpt,
-                        offset.0,
-                    );
-                }
-            }
-            let vx0 = reach.x0.max(l);
-            let vx1 = reach.x1.min(r);
-            if vx1 > vx0 {
-                let span_x = (vx1 - vx0) as u32;
-                let d_strip = span_x
-                    .div_ceil(max_strip_side)
-                    .max(1)
-                    .next_power_of_two()
-                    .min(render_divisor as u32) as i32;
-                let sw = span_x.div_ceil(d_strip as u32).max(1);
-                let cpt = (render_divisor / d_strip).max(1) as u32;
-                if t > reach.y0 && t < reach.y1 {
-                    enqueue_axis(
-                        self,
-                        WideStripSide::Top,
-                        false,
-                        t,
-                        false,
-                        t,
-                        b,
-                        vx0,
-                        vx1,
-                        sw,
-                        d_strip,
-                        cpt,
-                        offset.1,
-                    );
-                }
-                if b > reach.y0 && b < reach.y1 {
-                    enqueue_axis(
-                        self,
-                        WideStripSide::Bottom,
-                        false,
-                        b,
-                        true,
-                        t,
-                        b,
-                        vx0,
-                        vx1,
-                        sw,
-                        d_strip,
-                        cpt,
-                        offset.1,
-                    );
-                }
+        for job in self.plan_clamp_strips(&plan.clamp_clips, 2, offset) {
+            if let Some(strip) = self.take_cached_wide_strip(&job) {
+                self.insert_clamp_strip(&job, strip);
+            } else {
+                build.pending_strips.push(job);
             }
         }
-        // Group strips by dimensions so EDGE_STRIP_SCRATCH_SLOT avoids vertical/horizontal thrashing.
-        build.pending_strips.sort_by_key(|j| (j.vertical, j.sw, j.sh));
-        build.pending_strips.reverse();
         build.initialized = true;
         Ok(())
     }
@@ -8036,143 +7776,65 @@ impl Gpu {
     /// strips one at a time with deadline checks between strips, then walks the `d = 2` capture
     /// pass. Returns `Ok(true)` once `WideBlurCache` is ready in `self.wide_blur`, `Ok(false)` if
     /// paused at `self.deadline_ms`, or `Err` after tearing down cleanly.
+    /// Reclaims tile pages without touching the frame already composed from them.
+    #[inline(never)]
+    fn trim_wide_memory(&mut self, work: usize) {
+        self.drop_overview_page();
+        let strips = self.wide_strip_cache.take();
+        self.trim_transient();
+        let tile_bytes = self
+            .budget
+            .saturating_sub(self.bytes_beside_tiles() + self.readbacks.bytes.get() + work);
+        self.fit_tiles(tile_bytes);
+        self.wide_strip_cache = strips;
+    }
+
+    fn recycle_wide_build(&mut self, build: &WideBlurBuild) {
+        if let Some(mut halo) = self.reader_halo.take() {
+            let offset = (-(build.plan.cap_grid.x0 / 2), -(build.plan.cap_grid.y0 / 2));
+            let strips = std::mem::take(&mut halo.clamp_strips);
+            self.stash_wide_clamp_strips(build.inputs, build.plan.level, offset, strips);
+            self.recycle_reader_halo(halo);
+        }
+        self.release_oversized_halo_storage();
+    }
+
     #[inline(never)]
     fn step_wide_blur(&mut self, store: &Store, allow_yield: bool, stats: &mut DrawStats) -> Result<bool> {
         let Some(WideBlurState::Building(mut build)) = self.wide_blur.take() else {
             return Ok(matches!(self.wide_blur, Some(WideBlurState::Ready(_))));
         };
-        if !build.initialized
-            && let Err(e) = self.init_wide_blur_build(&mut build)
-        {
-            self.release_oversized_halo_storage();
-            return Err(e);
-        }
-        let mut rendered_strips = false;
-        while let Some(job) = build.pending_strips.pop() {
-            let strip_res = self.render_clamp_strip(
-                store,
-                build.plan.level.grid(),
-                build.background,
-                build.inputs.generation,
-                job.vertical,
-                job.ex0,
-                job.ey0,
-                job.sw,
-                job.sh,
-                job.d_strip,
-                job.reader_key,
-            );
-            match strip_res {
-                Ok(Some(patch)) => {
-                    self.insert_wide_clamp_strip(
-                        job.reader_key,
-                        job.side,
-                        HaloClampStrip {
-                            patch,
-                            straddle_frame: job.straddle_frame,
-                            clamp_weight: job.clamp_weight,
-                            samples_per_texel: job.samples_per_texel,
-                            short_start_dev: job.short_start_dev,
-                            long_start_dev: job.long_start_dev,
-                            strip_divisor: job.d_strip,
-                        },
-                    );
-                }
-                Ok(None) => {
-                    if !build.failed_strip_readers.contains(&job.reader_key) {
-                        build.failed_strip_readers.push(job.reader_key);
-                    }
-                }
-                Err(e) => {
-                    if let Some(halo) = self.reader_halo.take() {
-                        self.recycle_reader_halo(halo);
-                    }
-                    self.release_oversized_halo_storage();
-                    return Err(e);
-                }
+        loop {
+            if !build.initialized {
+                self.init_wide_blur_build(&mut build)?;
             }
-            rendered_strips = true;
-            if allow_yield && self.deadline_reached() {
-                self.wide_blur = Some(WideBlurState::Building(build));
-                return Ok(false);
-            }
-        }
-        let mut pass = match build.pass.take() {
-            Some(pass) => {
-                self.swap_halo_reader_planes(true);
-                pass
-            }
-            None => {
-                if rendered_strips && allow_yield && self.deadline_reached() {
+            match self.advance_wide_blur(store, &mut build, allow_yield, stats) {
+                Ok(false) => {
                     self.wide_blur = Some(WideBlurState::Building(build));
                     return Ok(false);
                 }
-                match self.begin_wide_blur_pass(store, &build) {
-                    Ok(mut pass) => {
-                        if allow_yield && self.deadline_reached() {
-                            self.pause_begun(&mut pass);
-                            self.swap_halo_reader_planes(true);
-                            build.pass = Some(pass);
-                            self.wide_blur = Some(WideBlurState::Building(build));
-                            return Ok(false);
-                        }
-                        pass
-                    }
-                    Err(e) => {
-                        self.release_oversized_halo_storage();
+                Ok(true) => break,
+                Err(e) => {
+                    self.recycle_wide_build(&build);
+                    if e.code != ErrorCode::Limit || build.retried {
                         return Err(e);
                     }
+                    // An isolated layer or reader can exceed the estimate. The composed frame
+                    // owns the pixels on screen, so free its idle pages for one retry.
+                    self.trim_wide_memory(self.budget);
+                    build.initialized = false;
+                    build.retried = true;
+                    build.failed_strip_readers.clear();
+                    if allow_yield {
+                        self.wide_blur = Some(WideBlurState::Building(build));
+                        return Ok(false);
+                    }
                 }
-            }
-        };
-        match self.walk_whole_pass(store, &mut pass, allow_yield) {
-            Ok(true) => {}
-            Ok(false) => {
-                self.swap_halo_reader_planes(true);
-                build.pass = Some(pass);
-                self.wide_blur = Some(WideBlurState::Building(build));
-                return Ok(false);
-            }
-            Err(e) => {
-                self.swap_halo_reader_planes(true);
-                if let Some(halo) = self.reader_halo.take() {
-                    self.recycle_reader_halo(halo);
-                }
-                self.release_oversized_halo_storage();
-                return Err(e);
             }
         }
-        let finished = self.finish_whole_pass(pass, build.inputs.generation);
-        self.swap_halo_reader_planes(true);
-        let s = match finished {
-            Ok(s) => s,
-            Err(e) => {
-                if let Some(halo) = self.reader_halo.take() {
-                    self.recycle_reader_halo(halo);
-                }
-                self.release_oversized_halo_storage();
-                return Err(e);
-            }
-        };
-        stats.encode_ms += s.encode_ms;
-        stats.render_ms += s.render_ms;
-        stats.prepare_masks_ms += s.prepare_masks_ms;
-        stats.vello_render_ms += s.vello_render_ms;
-        stats.reader_ms += s.reader_ms;
-        stats.shadow_ms += s.shadow_ms;
-        stats.submit_ms += s.submit_ms;
-        stats.draws += s.draws;
-        stats.vello_renders += s.vello_renders;
-        stats.bg_blur_ops += s.bg_blur_ops;
-        stats.shadow_ops += s.shadow_ops;
-        stats.shadow_hits += s.shadow_hits;
-        let mut halo = self.reader_halo.take().expect("wide blur halo");
+        let halo = self.reader_halo.as_mut().expect("wide blur halo");
         let blurred = std::mem::take(&mut halo.blurred);
-        let offset = (-(build.plan.cap_grid.x0 / 2), -(build.plan.cap_grid.y0 / 2));
-        let strips = std::mem::take(&mut halo.clamp_strips);
-        self.stash_wide_clamp_strips(build.inputs, build.plan.level, offset, strips);
-        self.recycle_reader_halo(halo);
-        self.release_oversized_halo_storage();
+        self.recycle_wide_build(&build);
         self.trim_pools(GPU_POOL_KEEP_BYTES);
         self.readers.flush_retired();
         self.wide_blur = Some(WideBlurState::Ready(Box::new(WideBlurCache {
@@ -8188,6 +7850,72 @@ impl Gpu {
             reduced_readers: build.failed_strip_readers,
         })));
         Ok(true)
+    }
+
+    #[inline(never)]
+    fn advance_wide_blur(
+        &mut self,
+        store: &Store,
+        build: &mut WideBlurBuild,
+        allow_yield: bool,
+        stats: &mut DrawStats,
+    ) -> Result<bool> {
+        while let Some(job) = build.pending_strips.pop() {
+            if let Some(strip) = self.render_clamp_strip(
+                store,
+                build.plan.level.grid(),
+                build.background,
+                build.inputs.generation,
+                &job,
+            )? {
+                self.insert_clamp_strip(&job, strip);
+            } else if !build.failed_strip_readers.contains(&job.reader_key) {
+                build.failed_strip_readers.push(job.reader_key);
+            }
+            if allow_yield && self.deadline_reached() {
+                return Ok(false);
+            }
+        }
+        let mut pass = if let Some(pass) = build.pass.take() {
+            self.swap_halo_reader_planes(true);
+            pass
+        } else {
+            let mut pass = self.begin_wide_blur_pass(store, build)?;
+            if allow_yield && self.deadline_reached() {
+                self.pause_begun(&mut pass);
+                self.swap_halo_reader_planes(true);
+                build.pass = Some(pass);
+                return Ok(false);
+            }
+            pass
+        };
+        match self.walk_whole_pass(store, &mut pass, allow_yield) {
+            Ok(true) => {
+                let result = self.finish_whole_pass(pass, build.inputs.generation);
+                self.swap_halo_reader_planes(true);
+                let drawn = result?;
+                stats.encode_ms += drawn.encode_ms;
+                stats.render_ms += drawn.render_ms;
+                stats.prepare_masks_ms += drawn.prepare_masks_ms;
+                stats.vello_render_ms += drawn.vello_render_ms;
+                stats.reader_ms += drawn.reader_ms;
+                stats.shadow_ms += drawn.shadow_ms;
+                stats.submit_ms += drawn.submit_ms;
+                stats.draws += drawn.draws;
+                stats.vello_renders += drawn.vello_renders;
+                stats.bg_blur_ops += drawn.bg_blur_ops;
+                stats.shadow_ops += drawn.shadow_ops;
+                stats.shadow_hits += drawn.shadow_hits;
+                Ok(true)
+            }
+            result => {
+                self.swap_halo_reader_planes(true);
+                if result.is_ok() {
+                    build.pass = Some(pass);
+                }
+                result
+            }
+        }
     }
 
     fn sample_wide_blur_patch(
@@ -8674,10 +8402,10 @@ impl Gpu {
                     }
                 }
                 let edges = HaloClampEdges {
-                    left: set.left.as_ref().map(|s| make_edge(s, true, src_origin, tier)),
-                    right: set.right.as_ref().map(|s| make_edge(s, true, src_origin, tier)),
-                    top: set.top.as_ref().map(|s| make_edge(s, false, src_origin, tier)),
-                    bottom: set.bottom.as_ref().map(|s| make_edge(s, false, src_origin, tier)),
+                    left: set.0[0].as_ref().map(|s| make_edge(s, true, src_origin, tier)),
+                    right: set.0[1].as_ref().map(|s| make_edge(s, true, src_origin, tier)),
+                    top: set.0[2].as_ref().map(|s| make_edge(s, false, src_origin, tier)),
+                    bottom: set.0[3].as_ref().map(|s| make_edge(s, false, src_origin, tier)),
                 };
                 let raw_crop = halo::subtexel_border_crop(sample_dirty, max_sigma);
                 let min_x = edges.left.as_ref().map_or(0, |e| e.straddle - 1);
@@ -9043,7 +8771,7 @@ impl Gpu {
             dst
         };
         let copy = padded.map(|(start, _)| (false, dst, start, (0, 0, width, height)));
-        let active = self.finish_scratch_to_frame(copy, 3)?;
+        let active = self.finish_scratch_to_frame(copy, 3, None)?;
         active.record_into(&mut stats, now() - t0);
         if capturing {
             stats.submits = self.submits.saturating_sub(submits0);
@@ -9175,12 +8903,12 @@ impl Gpu {
             }
         }
         let (w, h) = (u32::from(frame.width), u32::from(frame.height));
+        let t0 = now();
         self.ensure_compositor();
         self.masks.begin_frame();
         self.blur.begin_frame();
         self.shadow.begin_frame();
         self.trim_pools(GPU_POOL_KEEP_BYTES);
-        let t0 = now();
         let submits0 = self.submits;
         let bg_bits = background.map(f32::to_bits);
         let inputs = Self::inputs(store, generation, background);
@@ -9190,6 +8918,12 @@ impl Gpu {
         let view = frame.view;
         let scale = view.as_coeffs()[0];
         self.tiles.begin_scaled(background, scale, halo);
+        if let Some(plan) = wide_plan
+            && !options.moving
+            && !self.wide_cache_covers(plan, inputs)
+        {
+            self.tiles.invalidate_inexact_full();
+        }
         self.set_overview(store);
         self.tiles.moving = options.moving;
         // A stand-in after a limit was shown since the frame this one is laid on: that frame is
@@ -9212,7 +8946,13 @@ impl Gpu {
         let opening = self.opening_pending;
         let last = self.last;
         let plan_last = if opening { None } else { last };
-        let coarse_moving = options.moving && halo > 0;
+        let motion_present = options.moving && options.budget_ms < 0.0;
+        let budget_ms = if motion_present {
+            DIRECT_SLICE_MS
+        } else {
+            options.budget_ms
+        };
+        let coarse_moving = options.moving && (halo > 0 || !store.readers().is_empty());
         // Moving and composite-only frames never wait on a limited draw: they show a stand-in.
         let standin_on_limit = options.budget_ms < 0.0 || (options.moving && options.budget_ms > 0.0);
         macro_rules! or_standin {
@@ -9249,15 +8989,49 @@ impl Gpu {
             return Err(EngineError::limit("a camera the tiles can't follow (too far out)"));
         };
         let selection = self.tiles.drag_prepare(&mut plan, drag.map(DragFrame::input).as_ref());
-        // A composite-only frame can present cached tiles; direct tiles and drag layers
-        // need an actual draw to produce pixels, unless the cached halo is unverified or moving.
+        let direct_wide_gen = wide_plan.map(|_| generation);
+        let same_view = last.is_some_and(|l| l.view == view && l.size == (w, h));
+        let continues_direct = self.direct_slices.as_ref().is_some_and(|s| {
+            same_view
+                && s.bg == bg_bits
+                && s.halo == halo
+                && s.wide_gen == direct_wide_gen
+                && s.wide_degraded == wide_degraded
+                && self.cur == Some(s.frame)
+                && self.screen.standin.is_none()
+        });
+        if motion_present
+            && continues_direct
+            && let Some(s) = self.direct_slices.as_ref()
+            && let Some((shown_generation, _, exact)) = self.shown
+            && shown_generation == generation
+        {
+            let pending = plan.visible.len().saturating_sub(s.done.len()) as u32;
+            let exact = exact && pending == 0;
+            let stats = DrawStats {
+                direct: true,
+                plan: if exact { 2 } else { 1 },
+                exact,
+                standin: !exact,
+                pending,
+                reduced: s.reduced.len() as u32,
+                ..DrawStats::default()
+            };
+            return self.finish_frame(s.frame, stats, t0, submits0, None);
+        }
+        // A moving present may fill holes with bounded stand-ins. Only a verified, still
+        // present can start exact direct tiles.
+        let rough_fill = (motion_present || (coarse_moving && budget_ms >= 1.0))
+            && selection.is_none()
+            && plan.jobs.iter().any(|j| j.must && j.key.level == plan.level)
+            && (!plan.direct || !same_view || self.direct_motion.as_ref().is_none_or(|m| !m.pending.is_empty()));
         let composite_only = options.budget_ms < 0.0
-            && (!allow_direct
-                || options.moving
+            && (motion_present
+                || !allow_direct
                 || (selection.is_none()
                     && !plan.direct
                     && (self.pending_tile.is_some() || !plan.jobs.iter().any(|j| j.direct))));
-        if !composite_only && (selection.is_some() || plan.direct || options.budget_ms <= 0.0) {
+        if rough_fill || (!composite_only && (selection.is_some() || plan.direct || budget_ms <= 0.0)) {
             self.abort_pending_tile();
         }
         let mut stats = DrawStats {
@@ -9289,48 +9063,26 @@ impl Gpu {
         let frame_halo = if coarse_moving { 0 } else { halo };
         // Drawn straight into the frame after it's laid: what no slot could be kept for.
         let mut late: Vec<crate::tiles::Job> = Vec::new();
-        let budgeted = options.budget_ms > 0.0;
+        let budgeted = budget_ms > 0.0;
         let bake_t0 = now();
-        let walk_budget = self.walk_budget_ms(options.budget_ms);
+        let walk_budget = self.walk_budget_ms(budget_ms);
         let deadline = budgeted.then_some(bake_t0 + walk_budget);
         let mut wide_paused = false;
-        if options.moving {
+        if options.moving && (rough_fill || !composite_only) {
+            // The paused wide walk owns shared reader scratch. While this view has holes,
+            // finish its rough coverage before attempting exact capture again.
             self.abort_wide_blur_building();
         } else if composite_only {
-            if matches!(self.wide_blur, Some(WideBlurState::Building(_))) {
-                wide_paused = true;
-            }
+            wide_paused = matches!(self.wide_blur, Some(WideBlurState::Building(_)));
         } else if let Some(wp) = wide_plan {
-            let ready = if let Some(WideBlurState::Ready(c)) = self.wide_blur.as_mut()
-                && c.covers(wp, inputs)
-            {
-                c.vis_tiles_grid = wp.vis_tiles_grid;
-                c.apron_glass_safe = wp.apron_glass_safe;
-                c.residual_readers.clone_from(&wp.residual_readers);
-                true
-            } else {
-                false
-            };
-            if !ready {
+            if !self.update_wide_cache(wp, inputs) {
                 let need_wide = self.pending_tile.is_some() || plan.jobs.iter().any(|j| !j.detail && !j.rough);
                 if !need_wide {
                     if !matches!(self.wide_blur.as_ref(), Some(WideBlurState::Ready(c)) if c.inputs == inputs) {
                         self.abort_wide_blur();
                     }
                 } else {
-                    self.abort_pending_tile();
-                    let same_build = matches!(
-                        self.wide_blur.as_ref(),
-                        Some(WideBlurState::Building(b)) if b.inputs == inputs && b.plan == *wp
-                    );
-                    if !same_build {
-                        self.abort_wide_blur();
-                        self.wide_blur = Some(WideBlurState::Building(Box::new(WideBlurBuild::new(
-                            wp.clone(),
-                            inputs,
-                            background,
-                        ))));
-                    }
+                    let new_build = self.prepare_wide_build(wp, inputs, background);
                     let wide_budgeted = options.budget_ms != 0.0;
                     self.deadline_ms = if options.budget_ms > 0.0 {
                         deadline
@@ -9339,11 +9091,13 @@ impl Gpu {
                     } else {
                         None
                     };
-                    let step = self.step_wide_blur(store, wide_budgeted, &mut stats);
+                    let step = if new_build && last.is_none() && budgeted {
+                        Ok(false)
+                    } else {
+                        self.step_wide_blur(store, wide_budgeted, &mut stats)
+                    };
                     self.deadline_ms = None;
-                    if !step? {
-                        wide_paused = true;
-                    }
+                    wide_paused = !step?;
                 }
             }
         } else {
@@ -9369,14 +9123,16 @@ impl Gpu {
         // While the camera moves, a frame starts at most `MOVING_PASSES` GPU passes of tile work,
         // and none while the GPU hasn't finished the last frame's: what isn't drawn shows its
         // stand-in (the overview at worst), and input never queues behind GPU work.
-        let motion_capped = options.moving && options.budget_ms >= 1.0;
+        let motion_capped = options.moving && budget_ms >= 1.0;
         if !motion_capped {
             self.motion_starved.fed();
         }
         // Moving frames that started no tile work for `pacing::STARVE_MS`, while some was wanted:
         // this one starts one bounded unit whatever the GPU says, so tiles always fill in.
         let starved = motion_capped && self.motion_starved.starved(now());
-        let gpu_behind = motion_capped && !starved && self.gpu_behind(0);
+        // A bounded hole fill can follow one in-flight slice, even if ahead work just
+        // submitted it. Optional motion work still waits for the previous frame.
+        let gpu_behind = motion_capped && !starved && self.gpu_behind(u64::from(rough_fill));
         if gpu_behind {
             self.counters.motion_backoff = self.counters.motion_backoff.wrapping_add(1);
         }
@@ -9384,7 +9140,8 @@ impl Gpu {
         // they can't pause. While moving it's laid as stand-ins (the last frame moved, round what
         // changed, over the overview), with a few of its tiles drawn rough over them, the nearest
         // the middle first: bounded, soft, never an older frame's pixels.
-        let direct_moving = plan.direct && motion_capped && !composite_only && selection.is_none();
+        let direct_moving =
+            plan.direct && motion_capped && (!composite_only || rough_fill) && !wide_paused && selection.is_none();
         // At rest, under a real budget (or verified direct present), such a frame is drawn over
         // several frames (`DirectSlices`), within the budget each, nearest the middle first:
         // shown inexact, never old, until every tile is in. No budget: drawn at once, as before.
@@ -9393,14 +9150,14 @@ impl Gpu {
             && !wide_paused
             && !composite_only
             && selection.is_none()
-            && (options.budget_ms >= 1.0 || options.budget_ms < 0.0);
+            && (budget_ms >= 1.0 || budget_ms < 0.0);
         self.pass_budget = motion_capped.then_some(MOVING_PASSES);
         self.passes_at = self.passes;
         let mut budget_hit = false;
         let mut unfinished_must = false;
         // Tiles nothing stands in for drawn this frame (moving frames draw one past their passes).
         let mut must_drawn = 0u32;
-        if !composite_only && !wide_paused {
+        if !composite_only && !wide_paused && !rough_fill {
             // If we have a paused tile matching a job in this plan, resume it first so earlier
             // work completes cleanly before starting a new tile.
             let mut resumed_key: Option<TileKey> = None;
@@ -9411,11 +9168,7 @@ impl Gpu {
                 resumed_key = Some(key);
                 let pt_job = plan.jobs.iter().find(|j| j.key == key).copied();
                 let pt_must = pt_job.is_some_and(|j| j.must);
-                let pt_deadline = if pt_must && options.budget_ms < 1.0 {
-                    None
-                } else {
-                    deadline
-                };
+                let pt_deadline = if pt_must && budget_ms < 1.0 { None } else { deadline };
                 if gpu_behind || pt_deadline.is_some_and(|d| now() >= d) {
                     budget_hit = true;
                     stats.in_progress = true;
@@ -9494,7 +9247,7 @@ impl Gpu {
                 // Direct tiles have no cache slot to carry progress to the next frame.
                 // At rest, finish them together so a low-memory view can settle.
                 let enforce_must =
-                    budgeted && options.budget_ms >= 1.0 && stats.records >= 64 && (options.moving || !job.direct);
+                    budgeted && budget_ms >= 1.0 && stats.records >= 64 && (options.moving || !job.direct);
                 // Moving: behind the GPU, tile work waits; past the frame's GPU passes too, but of
                 // what nothing stands in for one tile a frame is still drawn, so it fills in.
                 let passes_spent = motion_capped
@@ -9560,14 +9313,10 @@ impl Gpu {
                 if budgeted {
                     // A drag composite also writes scratch this frame. Complete any tile
                     // started for it in one walk.
-                    self.deadline_ms = if selection.is_some() || (job.must && options.budget_ms < 1.0) {
+                    self.deadline_ms = if selection.is_some() || (job.must && budget_ms < 1.0) {
                         None
                     } else {
-                        job_deadline.or(if job.must && options.budget_ms >= 1.0 {
-                            deadline
-                        } else {
-                            None
-                        })
+                        job_deadline.or(if job.must && budget_ms >= 1.0 { deadline } else { None })
                     };
                     let step = self.start_slot_tile(
                         store,
@@ -9670,28 +9419,105 @@ impl Gpu {
                 }
             }
         }
-        if opening && !unfinished_must && self.pending_tile.is_none() {
-            self.opening_pending = false;
-        }
-        if direct_moving {
-            // The nearest the middle first, as many as a moving frame may: none while the GPU is
-            // behind, unless starved.
-            if !gpu_behind || starved {
-                // Rough (`exec::Backend::rough`): no readers, isolated scopes or shadows, so
-                // they're cheap and pause nowhere. Soft, never old, and drawn exactly at rest.
-                let mut nearest: Vec<crate::tiles::Job> = plan.jobs.clone();
-                nearest_middle(&mut nearest, plan.origin, (w, h));
-                late.extend(nearest.into_iter().take(DIRECT_MOVING_TILES).map(|mut j| {
-                    j.rough = true;
-                    j.detail = true;
-                    j
-                }));
+        if rough_fill && !plan.direct {
+            // These jobs cover holes in the composite. Mark them until a draw actually lands
+            // so that a blank part of the moved frame cannot cover them on the next slice.
+            for job in plan.jobs.iter().filter(|j| j.must && j.key.level == plan.level) {
+                self.tiles.mark_unpainted(job.key);
+                if !gpu_behind && late.len() < DIRECT_MOVING_TILES {
+                    late.push(crate::tiles::Job {
+                        direct: true,
+                        rough: true,
+                        detail: true,
+                        ..*job
+                    });
+                }
             }
             if late.is_empty() {
                 self.motion_starved.hungry(now());
             } else {
                 self.motion_starved.fed();
             }
+        }
+        if opening && !unfinished_must && self.pending_tile.is_none() {
+            self.opening_pending = false;
+        }
+        if direct_moving || (plan.direct && wide_paused && !same_view) {
+            // Keep the exposed edges of a new view even if its first frame paused for the
+            // exact cache. That frame may already have advanced `last` when motion resumes.
+            // Fill the newly exposed edge first. Within the same view, work through the
+            // list once so a pass cap cannot strand the tiles furthest from the centre.
+            let same_inputs = self.shown.is_some_and(|(g, bg, _)| g == generation && bg == bg_bits);
+            if !same_view || !same_inputs || self.direct_motion.is_none() {
+                let overlap = last.map_or(Rect::ZERO, |l| {
+                    (view * l.view.inverse()).transform_rect_bbox(Rect::new(
+                        0.0,
+                        0.0,
+                        f64::from(l.size.0),
+                        f64::from(l.size.1),
+                    ))
+                });
+                let preserve = same_inputs
+                    && (self.shown.is_some_and(|(_, _, exact)| exact)
+                        || self.direct_motion.as_ref().is_some_and(|m| m.pending.is_empty()));
+                let covered = if preserve {
+                    IRect {
+                        x0: overlap.x0.ceil() as i32,
+                        y0: overlap.y0.ceil() as i32,
+                        x1: overlap.x1.floor() as i32,
+                        y1: overlap.y1.floor() as i32,
+                    }
+                } else {
+                    IRect {
+                        x0: 0,
+                        y0: 0,
+                        x1: 0,
+                        y1: 0,
+                    }
+                };
+                let visible = Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
+                let covered_by_last = |job: &crate::tiles::Job| {
+                    let t = i64::from(TILE);
+                    let x = (i64::from(job.key.i) * t + plan.origin.0) as f64;
+                    let y = (i64::from(job.key.j) * t + plan.origin.1) as f64;
+                    let rect = Rect::new(x, y, x + f64::from(TILE), y + f64::from(TILE)).intersect(visible);
+                    if preserve {
+                        covered.contains_rect(IRect::around(rect))
+                    } else {
+                        overlap.contains_rect(rect)
+                    }
+                };
+                let mut pending = Vec::with_capacity(plan.jobs.len());
+                for covered_first in [false, true] {
+                    if preserve && covered_first {
+                        break;
+                    }
+                    for job in &plan.jobs {
+                        if covered_by_last(job) == covered_first {
+                            pending.push(job.key);
+                        }
+                    }
+                }
+                self.direct_motion = Some(DirectMotion { pending, covered });
+            }
+            let waiting = &self.direct_motion.as_ref().expect("moving direct tiles").pending;
+            if direct_moving && !gpu_behind {
+                late.extend(waiting.iter().take(DIRECT_MOVING_TILES).filter_map(|k| {
+                    let job = plan.jobs.iter().find(|j| j.key == *k)?;
+                    Some(crate::tiles::Job {
+                        rough: true,
+                        detail: true,
+                        ..*job
+                    })
+                }));
+            }
+            if !late.is_empty() {
+                self.motion_starved.fed();
+            } else if direct_moving && !waiting.is_empty() {
+                self.motion_starved.hungry(now());
+            }
+        } else if !motion_present {
+            self.direct_motion = None;
         }
         // A sliced frame (`DirectSlices`) goes on from the frame shown when that's its last
         // slice, for this view: laid beneath unchanged, so the tiles in it stay exact. It's the
@@ -9702,21 +9528,9 @@ impl Gpu {
         let mut slice_holes: Option<Vec<Rect>> = None;
         // The tiles this frame adds, each with whether it came out inexact and/or reduced.
         let mut slice_drawn: Vec<(TileKey, bool, bool)> = Vec::new();
-        let direct_wide_gen = wide_plan.is_some().then_some(generation);
         if direct_sliced {
             let view_bits = view.as_coeffs().map(f64::to_bits);
-            let goes_on = self.direct_slices.as_ref().is_some_and(|s| {
-                s.view == view_bits
-                    && s.size == (w, h)
-                    && s.bg == bg_bits
-                    && s.halo == frame_halo
-                    && s.wide_gen == direct_wide_gen
-                    && s.wide_degraded == wide_degraded
-                    && self.cur == Some(s.frame)
-                    && self.screen.standin.is_none()
-                    && last.is_some_and(|l| l.view == view && l.size == (w, h))
-            });
-            if goes_on {
+            if continues_direct {
                 // What changed, and where an image got another resolution (never a hole: the
                 // frame on screen shows there until drawn again, as for a refined tile). An edit
                 // here starts the slice budget over.
@@ -9729,26 +9543,22 @@ impl Gpu {
                 if edited {
                     s.resting = 0;
                 }
-                let mut dropped = Vec::new();
-                s.done.retain(|k| {
-                    let (x, y) = (i64::from(k.i) * t + origin.0, i64::from(k.j) * t + origin.1);
+                for job in &plan.jobs {
+                    let key = job.key;
+                    let (x, y) = (i64::from(key.i) * t + origin.0, i64::from(key.j) * t + origin.1);
                     let r = Rect::new(x as f64, y as f64, (x + t) as f64, (y + t) as f64);
-                    let under = gone
+                    if !gone
                         .iter()
-                        .any(|h| h.x0 < r.x1 && r.x0 < h.x1 && h.y0 < r.y1 && r.y0 < h.y1);
-                    if under {
-                        dropped.push(*k);
+                        .any(|h| h.x0 < r.x1 && r.x0 < h.x1 && h.y0 < r.y1 && r.y0 < h.y1)
+                    {
+                        continue;
                     }
-                    !under
-                });
-                // To the back of the queue to draw again, nearest the middle first among those
-                // dropped together; one already waiting keeps its place.
-                dropped.sort_by(|a, b| from_middle(a, origin, (w, h)).total_cmp(&from_middle(b, origin, (w, h))));
-                for k in dropped {
-                    s.inexact.remove(&k);
-                    s.reduced.remove(&k);
-                    if !s.redraw.contains(&k) {
-                        s.redraw.push(k);
+                    if let Some(at) = s.done.iter().position(|k| *k == key) {
+                        s.done.swap_remove(at);
+                        s.inexact.remove(&key);
+                        s.reduced.remove(&key);
+                        // Requeue in the plan's middle-first order. Earlier work keeps its place.
+                        s.redraw.push(key);
                     }
                 }
                 // None while it's the frame on screen (`TileCache::base_kept`).
@@ -9775,13 +9585,12 @@ impl Gpu {
             // dropped first) take turns, whichever starts alternating by slice: each slice makes
             // progress on both.
             let s = self.direct_slices.as_mut().expect("sliced frame");
-            let mut fresh: Vec<crate::tiles::Job> = plan
+            let fresh: Vec<crate::tiles::Job> = plan
                 .jobs
                 .iter()
                 .filter(|j| !s.done.contains(&j.key) && !s.redraw.contains(&j.key))
                 .copied()
                 .collect();
-            nearest_middle(&mut fresh, plan.origin, (w, h));
             let again: Vec<crate::tiles::Job> = s
                 .redraw
                 .iter()
@@ -9858,9 +9667,17 @@ impl Gpu {
             let fuse_present = late.is_empty() && selection.is_none();
             present_encoder = self.composite(&comp, dst, background, w, h, !fuse_present, &mut stats)?;
             stats.render_ms += now() - t1;
+            let direct_target = self
+                .direct_motion
+                .as_ref()
+                .filter(|m| direct_moving && !m.covered.is_empty())
+                .map_or(TileTarget::Scratch, |m| TileTarget::ScratchExcept(m.covered));
             for (n, job) in late.iter().enumerate() {
                 // A moving frame's rough tiles stop at the pass cap (the first always goes).
-                if job.rough && n > 0 && self.passes.wrapping_sub(self.passes_at) >= MOVING_PASSES {
+                if job.rough
+                    && n > 0
+                    && (self.passes.wrapping_sub(self.passes_at) >= MOVING_PASSES || now() >= bake_t0 + walk_budget)
+                {
                     stats.pending += 1;
                     direct_exact = false;
                     continue;
@@ -9888,7 +9705,7 @@ impl Gpu {
                     wide_degraded && !job.rough,
                     if job.rough { 0 } else { frame_halo },
                     background,
-                    TileTarget::Scratch,
+                    direct_target,
                     &plan,
                     dst,
                     &mut stats,
@@ -9900,6 +9717,12 @@ impl Gpu {
                 } else {
                     or_standin!(drawn)
                 };
+                if direct_moving && let Some(motion) = self.direct_motion.as_mut() {
+                    motion.pending.remove(0);
+                }
+                if job.rough && job.direct {
+                    self.tiles.mark_painted(job.key);
+                }
                 direct_exact &= !tile_detail && !job.rough && exact;
                 if !job.rough {
                     slowest_tile = Some(slowest_tile.unwrap_or(0.0).max(now() - tile_t0));
@@ -9926,7 +9749,7 @@ impl Gpu {
             stats.queued += self.tiles.overview_left(scale);
         }
         stats.pending = stats.pending.max(u32::from(self.opening_pending || unfinished_must));
-        stats.exact = (plan.direct || stats.exact) && direct_exact && stats.pending == 0;
+        stats.exact = !direct_moving && (plan.direct || stats.exact) && direct_exact && stats.pending == 0;
         if direct_sliced {
             // Exact once every tile is in, none inexact (as drawn last), whichever frame drew it.
             let inexact = slice_drawn.iter().any(|(_, inexact, _)| *inexact)
@@ -10085,6 +9908,11 @@ impl Gpu {
         self.blur.begin_frame();
         self.shadow.begin_frame();
         self.tiles.begin_scaled(background, last.view.as_coeffs()[0], halo);
+        if let Some(plan) = wide_plan
+            && !self.wide_cache_covers(plan, inputs)
+        {
+            self.tiles.invalidate_inexact_full();
+        }
         self.set_overview(store);
         self.tiles.moving = false;
         self.tiles.bake_overview = true;
@@ -10117,17 +9945,7 @@ impl Gpu {
         let walk_budget = self.walk_budget_ms(budget_ms);
         let deadline = budgeted.then_some(t0 + walk_budget);
         if let Some(wp) = wide_plan {
-            let ready = if let Some(WideBlurState::Ready(c)) = self.wide_blur.as_mut()
-                && c.covers(wp, inputs)
-            {
-                c.vis_tiles_grid = wp.vis_tiles_grid;
-                c.apron_glass_safe = wp.apron_glass_safe;
-                c.residual_readers.clone_from(&wp.residual_readers);
-                true
-            } else {
-                false
-            };
-            if !ready {
+            if !self.update_wide_cache(wp, inputs) {
                 let need_wide =
                     !opening && (self.pending_tile.is_some() || plan.jobs.iter().any(|j| !j.detail && !j.rough));
                 if !need_wide {
@@ -10135,19 +9953,7 @@ impl Gpu {
                         self.abort_wide_blur();
                     }
                 } else {
-                    self.abort_pending_tile();
-                    let same_build = matches!(
-                        self.wide_blur.as_ref(),
-                        Some(WideBlurState::Building(b)) if b.inputs == inputs && b.plan == *wp
-                    );
-                    if !same_build {
-                        self.abort_wide_blur();
-                        self.wide_blur = Some(WideBlurState::Building(Box::new(WideBlurBuild::new(
-                            wp.clone(),
-                            inputs,
-                            background,
-                        ))));
-                    }
+                    self.prepare_wide_build(wp, inputs, background);
                     self.deadline_ms = deadline;
                     let step = self.step_wide_blur(store, budgeted, &mut stats);
                     self.deadline_ms = None;
@@ -10564,7 +10370,7 @@ impl Gpu {
                     return Err(e);
                 }
             },
-            TileTarget::Scratch | TileTarget::ScratchOnly => None,
+            TileTarget::Scratch | TileTarget::ScratchExcept(_) | TileTarget::ScratchOnly => None,
         };
         let only = matches!(target, TileTarget::ScratchOnly);
 
@@ -10595,7 +10401,11 @@ impl Gpu {
             }
         };
 
-        let active = self.finish_scratch_to_frame(copy_info, 4)?;
+        let covered = match target {
+            TileTarget::ScratchExcept(covered) => Some(covered),
+            _ => None,
+        };
+        let active = self.finish_scratch_to_frame(copy_info, 4, covered)?;
         let reduced = s.reduced > 0 || active.total_reduced > 0 || wide_degraded;
         // Exact only if nothing stood in: no level of detail, no provisional record, no reduced effect.
         let exact = s.exact() && !reduced;
@@ -10841,7 +10651,7 @@ impl Gpu {
                     None => None,
                 };
                 let copy = place.map(|(_, (page, x, y))| (true, page, (h, h), (x, y, TILE, TILE)));
-                let active = match self.finish_scratch_to_frame(copy, 6) {
+                let active = match self.finish_scratch_to_frame(copy, 6, None) {
                     Ok(active) => active,
                     Err(e) => {
                         if let Some((s, _)) = place {

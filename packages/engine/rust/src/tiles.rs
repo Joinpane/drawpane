@@ -1388,6 +1388,11 @@ impl TileCache {
         self.unpainted.insert(key);
     }
 
+    /// Records an uncovered tile drawn directly into the current frame.
+    pub fn mark_painted(&mut self, key: TileKey) {
+        self.unpainted.remove(&key);
+    }
+
     /// Gives back a slot handed out for a tile that wasn't drawn (its draw failed).
     pub fn release(&mut self, key: TileKey, slot: u32) {
         if self.tiles.get(&key).is_some_and(|e| e.slot == slot) {
