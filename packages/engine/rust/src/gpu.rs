@@ -9439,8 +9439,9 @@ impl Gpu {
         if direct_moving || (plan.direct && wide_paused && !same_view) {
             // Keep the exposed edges of a new view even if its first frame paused for the
             // exact cache. That frame may already have advanced `last` when motion resumes.
-            // Fill the newly exposed edge first. Within the same view, work through the
-            // list once so a pass cap cannot strand the tiles furthest from the centre.
+            // Fill exposed edges first on a pure pan. When the content changes, start
+            // near the centre so repeated pans cannot postpone showing the edit.
+            // Within one view, continue the list across motion slices.
             if !same_view || !same_inputs || self.direct_motion.is_none() {
                 let overlap = last.map_or(Rect::ZERO, |l| {
                     (view * l.view.inverse()).transform_rect_bbox(Rect::new(
@@ -9482,11 +9483,11 @@ impl Gpu {
                 };
                 let mut pending = Vec::with_capacity(plan.jobs.len());
                 for covered_first in [false, true] {
-                    if preserve && covered_first {
+                    if covered_first && (preserve || !same_inputs) {
                         break;
                     }
                     for job in &plan.jobs {
-                        if covered_by_last(job) == covered_first {
+                        if !same_inputs || covered_by_last(job) == covered_first {
                             pending.push(job.key);
                         }
                     }
