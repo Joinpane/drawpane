@@ -8952,7 +8952,7 @@ impl Gpu {
         } else {
             options.budget_ms
         };
-        let coarse_moving = options.moving && (halo > 0 || !store.readers().is_empty());
+        let coarse_moving = options.moving && halo > 0;
         // Moving and composite-only frames never wait on a limited draw: they show a stand-in.
         let standin_on_limit = options.budget_ms < 0.0 || (options.moving && options.budget_ms > 0.0);
         macro_rules! or_standin {
@@ -9028,19 +9028,20 @@ impl Gpu {
                 return self.finish_frame(self.cur.expect("a covered moving frame"), stats, t0, submits0, None);
             }
         }
-        // A moving present may fill holes with bounded stand-ins. Only a verified, still
-        // present can start exact direct tiles.
-        let rough_fill = (motion_present || (coarse_moving && budget_ms >= 1.0))
-            && selection.is_none()
-            && plan.jobs.iter().any(|j| j.must && j.key.level == plan.level)
-            && (!plan.direct || !same_view || self.direct_motion.as_ref().is_none_or(|m| !m.pending.is_empty()));
+        // A moving present can fill uncovered tiles within the normal motion budget. Use the
+        // slot-backed path whenever the planner found a slot, so nearby pans can reuse it.
+        let wants_motion_tiles = options.moving && budget_ms >= 1.0 && selection.is_none();
+        let rough_fill = wants_motion_tiles && plan.jobs.iter().any(|j| j.direct && j.must);
         let composite_only = options.budget_ms < 0.0
-            && (motion_present
-                || !allow_direct
-                || (selection.is_none()
-                    && !plan.direct
-                    && (self.pending_tile.is_some() || !plan.jobs.iter().any(|j| j.direct))));
-        if rough_fill || (!composite_only && (selection.is_some() || plan.direct || budget_ms <= 0.0)) {
+            && if motion_present {
+                !wants_motion_tiles || !plan.jobs.iter().any(|j| j.must)
+            } else {
+                !allow_direct
+                    || (selection.is_none()
+                        && !plan.direct
+                        && (self.pending_tile.is_some() || !plan.jobs.iter().any(|j| j.direct)))
+            };
+        if !composite_only && (selection.is_some() || plan.direct || budget_ms <= 0.0) {
             self.abort_pending_tile();
         }
         let mut stats = DrawStats {
@@ -9077,7 +9078,7 @@ impl Gpu {
         let walk_budget = self.walk_budget_ms(budget_ms);
         let deadline = budgeted.then_some(bake_t0 + walk_budget);
         let mut wide_paused = false;
-        if options.moving && (rough_fill || !composite_only) {
+        if options.moving && !composite_only {
             // The paused wide walk owns shared reader scratch. While this view has holes,
             // finish its rough coverage before attempting exact capture again.
             self.abort_wide_blur_building();
@@ -9149,8 +9150,7 @@ impl Gpu {
         // they can't pause. While moving it's laid as stand-ins (the last frame moved, round what
         // changed, over the overview), with a few of its tiles drawn rough over them, the nearest
         // the middle first: bounded, soft, never an older frame's pixels.
-        let direct_moving =
-            plan.direct && motion_capped && (!composite_only || rough_fill) && !wide_paused && selection.is_none();
+        let direct_moving = plan.direct && wants_motion_tiles && !composite_only && !wide_paused;
         // At rest, under a real budget (or verified direct present), such a frame is drawn over
         // several frames (`DirectSlices`), within the budget each, nearest the middle first:
         // shown inexact, never old, until every tile is in. No budget: drawn at once, as before.
@@ -9166,7 +9166,7 @@ impl Gpu {
         let mut unfinished_must = false;
         // Tiles nothing stands in for drawn this frame (moving frames draw one past their passes).
         let mut must_drawn = 0u32;
-        if !composite_only && !wide_paused && !rough_fill {
+        if !composite_only && !wide_paused {
             // If we have a paused tile matching a job in this plan, resume it first so earlier
             // work completes cleanly before starting a new tile.
             let mut resumed_key: Option<TileKey> = None;
@@ -9303,9 +9303,9 @@ impl Gpu {
                     continue;
                 }
                 if job.direct {
-                    // Drawn straight into the frame, at once (it can't pause at the pass cap):
-                    // while moving, only as a starved frame's one unit.
-                    if motion_capped && (!starved || must_drawn > 0) {
+                    // Jobs without a slot draw over the composite. These are rough during
+                    // motion so a direct draw cannot turn into an unbounded reader replay.
+                    if motion_capped && late.len() >= DIRECT_MOVING_TILES {
                         self.tiles.mark_unpainted(job.key);
                         unfinished_must = true;
                         continue;
@@ -9428,26 +9428,6 @@ impl Gpu {
                 }
             }
         }
-        if rough_fill && !plan.direct {
-            // These jobs cover holes in the composite. Mark them until a draw actually lands
-            // so that a blank part of the moved frame cannot cover them on the next slice.
-            for job in plan.jobs.iter().filter(|j| j.must && j.key.level == plan.level) {
-                self.tiles.mark_unpainted(job.key);
-                if !gpu_behind && late.len() < DIRECT_MOVING_TILES {
-                    late.push(crate::tiles::Job {
-                        direct: true,
-                        rough: true,
-                        detail: true,
-                        ..*job
-                    });
-                }
-            }
-            if late.is_empty() {
-                self.motion_starved.hungry(now());
-            } else {
-                self.motion_starved.fed();
-            }
-        }
         if opening && !unfinished_must && self.pending_tile.is_none() {
             self.opening_pending = false;
         }
@@ -9510,14 +9490,12 @@ impl Gpu {
             }
             let waiting = &self.direct_motion.as_ref().expect("moving direct tiles").pending;
             if direct_moving && !gpu_behind {
-                late.extend(waiting.iter().take(DIRECT_MOVING_TILES).filter_map(|k| {
-                    let job = plan.jobs.iter().find(|j| j.key == *k)?;
-                    Some(crate::tiles::Job {
-                        rough: true,
-                        detail: true,
-                        ..*job
-                    })
-                }));
+                late.extend(
+                    waiting
+                        .iter()
+                        .take(DIRECT_MOVING_TILES)
+                        .filter_map(|k| plan.jobs.iter().find(|j| j.key == *k).copied()),
+                );
             }
             if !late.is_empty() {
                 self.motion_starved.fed();
@@ -9645,10 +9623,19 @@ impl Gpu {
                 unfinished_must = true;
                 late.clear();
             }
+            if motion_capped {
+                for job in &mut late {
+                    job.rough = true;
+                    job.detail = true;
+                    self.tiles.mark_unpainted(job.key);
+                }
+            }
             // A sliced frame draws only what its budget allows of `late`: the rest is laid
             // beneath (the frame on screen, or stand-ins), so none counts as drawn here.
             for job in &mut plan.jobs {
-                job.direct = !direct_sliced && late.iter().any(|l| l.key == job.key);
+                // Rough work may hit the motion cap before it draws. Compose the previous
+                // frame beneath it even if the rough jobs are scheduled to cover every tile.
+                job.direct = !direct_sliced && late.iter().any(|l| l.key == job.key && !l.rough);
             }
             let comp = if let Some(holes) = slice_holes.take() {
                 Composite {
@@ -9686,9 +9673,8 @@ impl Gpu {
                     && n > 0
                     && (self.passes.wrapping_sub(self.passes_at) >= MOVING_PASSES || now() >= bake_t0 + walk_budget)
                 {
-                    stats.pending += 1;
                     direct_exact = false;
-                    continue;
+                    break;
                 }
                 // A sliced frame's tiles stop where the next would end past its budget, by the
                 // slowest tile of the series so far (the first always goes: a tile can't pause),
@@ -9725,19 +9711,17 @@ impl Gpu {
                 } else {
                     or_standin!(drawn)
                 };
-                if job.rough
-                    && let Some(motion) = self.direct_motion.as_mut()
-                    && let Some(i) = motion.pending.iter().position(|k| *k == job.key)
-                {
-                    motion.pending.remove(i);
-                }
-                if job.rough && job.direct {
+                if job.rough {
                     self.tiles.mark_painted(job.key);
-                }
-                direct_exact &= !tile_detail && !job.rough && exact;
-                if !job.rough {
+                    if let Some(motion) = self.direct_motion.as_mut()
+                        && let Some(i) = motion.pending.iter().position(|k| *k == job.key)
+                    {
+                        motion.pending.remove(i);
+                    }
+                } else {
                     slowest_tile = Some(slowest_tile.unwrap_or(0.0).max(now() - tile_t0));
                 }
+                direct_exact &= !tile_detail && !job.rough && exact;
                 if direct_sliced {
                     slice_drawn.push((job.key, tile_detail || !exact, tile_reduced));
                 }
