@@ -7501,26 +7501,25 @@ for (const build of ["browser", "webgl"] as const) {
             }
             const pixels = await readPx(engine);
             let afterAhead = { pending: 0, inProgress: false };
-            let afterPresent = {
-              pending: 0,
-              inProgress: false,
-              exact: f.exact,
-              reduced: f.reduced,
-            };
+            const afterPresent: {
+              moving: boolean;
+              pending: number;
+              inProgress: boolean;
+              exact: boolean;
+              reduced: number;
+            }[] = [];
             if (!requireExact) {
               const aa = take(renderGpuAhead.call(engine, bg, 8));
               await drain(engine);
-              // A moving present between slices keeps the completed direct frame on screen.
-              const ap = take(renderGpu.call(engine, w, h, zoom, x, y, dpr, bg, true, -1, true));
-              await drain(engine);
-              if (ap.exact) exactSnapshots.push(await readPx(engine));
               afterAhead = { pending: aa.pending, inProgress: aa.inProgress };
-              afterPresent = {
-                pending: ap.pending,
-                inProgress: ap.inProgress,
-                exact: ap.exact,
-                reduced: ap.reduced,
-              };
+              for (const moving of [false, true]) {
+                const ap = take(
+                  renderGpu.call(engine, w, h, zoom, x, y, dpr, bg, moving, -1, true),
+                );
+                await drain(engine);
+                if (ap.exact) exactSnapshots.push(await readPx(engine));
+                afterPresent.push({ moving, ...ap });
+              }
             }
             return { f, slices, pixels, exactSnapshots, afterAhead, afterPresent };
           };
@@ -7542,7 +7541,7 @@ for (const build of ["browser", "webgl"] as const) {
             pixels: Uint8Array;
             exactSnapshots: Uint8Array[];
             afterAhead: { pending: number; inProgress: boolean };
-            afterPresent: { pending: number; inProgress: boolean; exact: boolean; reduced: number };
+            afterPresent: Awaited<ReturnType<typeof runStep>>["afterPresent"];
           }[] = [];
           const engTight = await makeEngine({
             gpu_bytes: 48 * 1024 * 1024,
@@ -7618,18 +7617,18 @@ for (const build of ["browser", "webgl"] as const) {
           pending: 0,
           inProgress: false,
         });
-        expect(row.afterPresent.pending, `${row.name} stays settled on follow-up present`).toBe(0);
-        expect(row.afterPresent.inProgress, `${row.name} stays idle on follow-up present`).toBe(
-          false,
-        );
+        for (const present of row.afterPresent) {
+          const name = `${row.name} ${present.moving ? "moving" : "still"} follow-up present`;
+          expect(present.pending, `${name} stays settled`).toBe(0);
+          expect(present.inProgress, `${name} stays idle`).toBe(false);
+          if (!present.exact) {
+            expect(present.reduced, `${name} preserves the reduction`).toBeGreaterThan(0);
+          }
+        }
         if (row.exact) {
           expect(row.diff.maxDelta, `${row.name} exact pixels match the reference`).toBe(0);
         } else {
           expect(row.reduced, `${row.name} degraded tiles report reduced`).toBeGreaterThan(0);
-          expect(
-            row.afterPresent.reduced,
-            `${row.name} follow-up present preserves the reduction`,
-          ).toBeGreaterThan(0);
         }
         expect(
           row.diff.maxDelta,

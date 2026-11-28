@@ -265,8 +265,7 @@ pub struct Composite {
     /// an image once shown never goes back to its placeholder or a coarser level, however many
     /// times it changed. The overview's are told apart by slot (`OVERVIEW_SLOT` on).
     pub beneath: Vec<Scaled>,
-    /// The overview's current tiles, scaled, beneath the last frame: what shows where nothing
-    /// nearer does.
+    /// Current stand-ins laid beneath the last frame. Normally only the overview.
     pub under: Vec<Scaled>,
     pub scaled: Vec<Scaled>,
     pub copies: Vec<Copy>,
@@ -1437,6 +1436,17 @@ impl TileCache {
             .values()
             .filter(|e| e.used == self.frame && e.slot < OVERVIEW_SLOT)
             .count()
+    }
+
+    /// Slot boundary below which page reclamation could evict a tile the current plan uses.
+    #[cfg(feature = "gpu-common")]
+    pub fn pinned_slot_end(&self) -> usize {
+        self.tiles
+            .values()
+            .filter(|e| e.used == self.frame && !e.stale && e.slot < OVERVIEW_SLOT)
+            .map(|e| e.slot as usize + 1)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Pins a held tile, taking it from the frame's `room` if it wasn't pinned yet.

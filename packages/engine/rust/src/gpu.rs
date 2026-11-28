@@ -1514,6 +1514,30 @@ struct ReaderHalo {
 }
 
 impl ReaderHalo {
+    #[inline(never)]
+    fn new(downstream_readers: Vec<(u32, usize)>) -> Self {
+        Self {
+            capture: None,
+            strip_capture: None,
+            wide_capture: false,
+            wide_targets: Vec::new(),
+            wide_last: None,
+            wide_done: false,
+            native_prog_cutover: f32::INFINITY,
+            native_unif_cutover: f32::INFINITY,
+            downstream_readers,
+            downstream_mid_readers: Vec::new(),
+            coarse_post_scopes: Vec::new(),
+            inside_coarse_post_scope: 0,
+            post_scopes: HaloMap::new(),
+            prefixes: HaloMap::new(),
+            blurred: HaloMap::new(),
+            progressive_mid: HaloMap::new(),
+            progressive_far: HaloMap::new(),
+            clamp_strips: HaloMap::new(),
+        }
+    }
+
     fn map_rect_to_grid(rect: IRect, origin: (i32, i32), divisor: i32, offset: (i32, i32)) -> IRect {
         let floor = |p: i32| p.div_euclid(divisor);
         let ceil = |p: i32| -floor(-p);
@@ -1962,6 +1986,8 @@ pub struct Gpu {
     pub budget: usize,
     /// Exact byte shortfall recorded by the last `reserve` memory-limit refusal.
     last_limit_shortfall: Cell<usize>,
+    /// Admission threshold reported to the engine after a failed wide build.
+    pub(crate) wide_retry_pixels: Option<usize>,
     /// Actual device limits validated before allocating textures or read-back buffers.
     max_texture_2d: u32,
     max_buffer_size: u64,
@@ -2866,6 +2892,7 @@ impl Gpu {
             bytes: (ATLAS_SIDE * ATLAS_SIDE * 4 + 16 * 16 * 4) as usize,
             budget: crate::limits::Limits::default().gpu_bytes,
             last_limit_shortfall: Cell::new(0),
+            wide_retry_pixels: None,
             max_texture_2d: device_limits.max_texture_dimension_2d,
             max_buffer_size: device_limits.max_buffer_size,
             readbacks: Rc::new(Flights::default()),
@@ -4849,6 +4876,11 @@ impl Gpu {
         (self.page_side as usize) * (self.page_side as usize) * 4
     }
 
+    #[inline(never)]
+    fn wide_pinned_bytes(&self) -> usize {
+        self.tiles.pinned_slot_end().div_ceil(self.per_page() as usize) * self.page_bytes()
+    }
+
     /// Bytes the engine holds on the GPU outside its tile pages.
     fn bytes_beside_tiles(&self) -> usize {
         self.bytes().saturating_sub(self.pages.len() * self.page_bytes())
@@ -5669,6 +5701,7 @@ impl Gpu {
 
     /// Side and pixel limits for a world-grid `d = 2` wide-blur capture (`WideBlurPlan`),
     /// separating adapter limits from the memory available after reclaiming idle tile pages.
+    #[inline(never)]
     pub fn wide_blur_limits(&self, generation: u64, level: Option<crate::tiles::Level>) -> halo::WideBlurLimits {
         let (max_side, adapter_pixels) = if self.fallback_adapter {
             (self.max_texture_2d.min(WIDE_BLUR_MAX_SIDE_SW), WIDE_BLUR_MAX_PIXELS_SW)
@@ -5696,7 +5729,6 @@ impl Gpu {
             }
             _ => (0, 0),
         };
-        let overview_bytes = self.overview_page.as_ref().map_or(0, |o| o.bytes);
         let strip_scratch_bytes = self.scratches[EDGE_STRIP_SCRATCH_SLOT]
             .as_ref()
             .map_or(0, |s| (s.width as usize) * (s.height as usize) * 8);
@@ -5726,7 +5758,6 @@ impl Gpu {
                 .map_or(0, |s| (s.width as usize) * (s.height as usize) * 8)
         };
         let freed = cache_bytes
-            + overview_bytes
             + strip_scratch_bytes
             + stale_strip_cache_bytes
             + halo_planes_bytes
@@ -5738,7 +5769,9 @@ impl Gpu {
             + self.scratches[FAR_HALO_SCRATCH_SLOT]
                 .as_ref()
                 .map_or(0, |s| (s.width as usize) * (s.height as usize) * 8);
-        let held = self.bytes_beside_tiles().saturating_sub(self.pool_bytes) + self.readbacks.bytes.get();
+        let held = self.bytes_beside_tiles().saturating_sub(self.pool_bytes)
+            + self.wide_pinned_bytes()
+            + self.readbacks.bytes.get();
         let room = self.budget.saturating_sub(held.saturating_sub(freed));
         // A ready or in-progress capture already has storage for this generation and level.
         let mem_pixels = (room / WIDE_BLUR_BYTES_PER_PIXEL).max(reserved_pixels);
@@ -6229,6 +6262,7 @@ impl Gpu {
         e.code == ErrorCode::Limit && (b.ends_with(b" MiB") || b.ends_with(b"available"))
     }
 
+    #[inline(never)]
     fn memory_limit_shortfall(&self, e: &EngineError) -> Option<usize> {
         if !Self::is_memory_limit(e) {
             return None;
@@ -6927,7 +6961,9 @@ impl Gpu {
                         return Err(e);
                     }
                     if attempt == 0 && e.code == ErrorCode::Limit {
-                        self.drop_overview_page();
+                        if self.reader_halo.as_ref().is_some_and(|h| h.wide_targets.is_empty()) {
+                            self.drop_overview_page();
+                        }
                         self.trim_transient();
                         continue;
                     }
@@ -7118,11 +7154,7 @@ impl Gpu {
         let frame_size = (coarse_size.0 * supersample, coarse_size.1 * supersample);
         // Recycle any previous tier's edge strips and capture fresh ones at this tier's grid.
         let old_strips = std::mem::take(&mut self.reader_halo.as_mut().expect("reader halo").clamp_strips);
-        for (_, set) in old_strips.into_vec() {
-            for patch in set.into_patches() {
-                self.recycle_halo_prefix(patch);
-            }
-        }
+        self.recycle_clamp_strips(old_strips);
         let failed_strips = self.capture_clamp_strips(
             store,
             frame,
@@ -7167,6 +7199,21 @@ impl Gpu {
                 Err(e)
             }
         }
+    }
+
+    #[inline(never)]
+    fn accumulate_reader_stats(dst: &mut DrawStats, src: &DrawStats) {
+        dst.encode_ms += src.encode_ms;
+        dst.render_ms += src.render_ms;
+        dst.prepare_masks_ms += src.prepare_masks_ms;
+        dst.vello_render_ms += src.vello_render_ms;
+        dst.reader_ms += src.reader_ms;
+        dst.shadow_ms += src.shadow_ms;
+        dst.submit_ms += src.submit_ms;
+        dst.vello_renders += src.vello_renders;
+        dst.bg_blur_ops += src.bg_blur_ops;
+        dst.shadow_ops += src.shadow_ops;
+        dst.shadow_hits += src.shadow_hits;
     }
 
     /// Releases oversized halo scratch targets and reader planes after a frame finishes so
@@ -7263,26 +7310,12 @@ impl Gpu {
             ));
         }
         let lowest_div = plan.mid_divisor.unwrap_or(plan.far_divisor);
-        self.reader_halo = Some(ReaderHalo {
-            capture: None,
-            strip_capture: None,
-            wide_capture: false,
-            wide_targets: Vec::new(),
-            wide_last: None,
-            wide_done: false,
-            native_prog_cutover: halo::progressive_cutover_sigma(lowest_div),
-            native_unif_cutover: halo::uniform_cutover_sigma(lowest_div),
-            downstream_readers: plan.downstream_readers.clone(),
-            downstream_mid_readers: plan.downstream_mid_readers.clone(),
-            coarse_post_scopes: plan.coarse_post_scopes.clone(),
-            inside_coarse_post_scope: 0,
-            post_scopes: HaloMap::new(),
-            prefixes: HaloMap::new(),
-            blurred: HaloMap::new(),
-            progressive_mid: HaloMap::new(),
-            progressive_far: HaloMap::new(),
-            clamp_strips: HaloMap::new(),
-        });
+        let mut halo = ReaderHalo::new(plan.downstream_readers.clone());
+        halo.native_prog_cutover = halo::progressive_cutover_sigma(lowest_div);
+        halo.native_unif_cutover = halo::uniform_cutover_sigma(lowest_div);
+        halo.downstream_mid_readers = plan.downstream_mid_readers.clone();
+        halo.coarse_post_scopes = plan.coarse_post_scopes.clone();
+        self.reader_halo = Some(halo);
 
         // If a mid-range tier exists and upstream blurs feed downstream readers, ensure the far
         // tier captures the full aligned mid-tier replay extent so mid-tier readers never miss
@@ -7329,20 +7362,10 @@ impl Gpu {
     ) -> Result<Option<DrawStats>> {
         #[inline(never)]
         fn accumulate(dst: &mut DrawStats, src: &DrawStats) {
-            dst.encode_ms += src.encode_ms;
-            dst.render_ms += src.render_ms;
-            dst.prepare_masks_ms += src.prepare_masks_ms;
-            dst.vello_render_ms += src.vello_render_ms;
-            dst.reader_ms += src.reader_ms;
-            dst.shadow_ms += src.shadow_ms;
-            dst.submit_ms += src.submit_ms;
+            Gpu::accumulate_reader_stats(dst, src);
             dst.submits += src.submits;
-            dst.vello_renders += src.vello_renders;
             dst.glass_ops += src.glass_ops;
             dst.glass_batched += src.glass_batched;
-            dst.bg_blur_ops += src.bg_blur_ops;
-            dst.shadow_ops += src.shadow_ops;
-            dst.shadow_hits += src.shadow_hits;
             dst.reduced += src.reduced;
         }
         let far_prog_cut = halo::progressive_cutover_sigma(plan.far_divisor);
@@ -7495,15 +7518,20 @@ impl Gpu {
         for (_, p) in halo.progressive_far.into_vec() {
             self.recycle_halo_prefix(p.patch);
         }
-        for (_, s) in halo.clamp_strips.into_vec() {
-            for p in s.into_patches() {
-                self.recycle_halo_prefix(p);
-            }
-        }
+        self.recycle_clamp_strips(halo.clamp_strips);
         for (_, ps) in halo.post_scopes.into_vec() {
             self.recycle_halo_prefix(ps.main);
             if let Some(b) = ps.backdrop {
                 self.recycle_halo_prefix(b);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn recycle_clamp_strips(&mut self, strips: HaloMap<HaloClampStripSet>) {
+        for (_, set) in strips.into_vec() {
+            for patch in set.into_patches() {
+                self.recycle_halo_prefix(patch);
             }
         }
     }
@@ -7527,19 +7555,12 @@ impl Gpu {
         if items.is_empty() {
             return;
         }
-        if self
-            .wide_strip_cache
-            .as_ref()
-            .is_some_and(|c| c.inputs != inputs || c.level != level)
-        {
-            self.clear_wide_strip_cache();
-        }
-        let cache = self.wide_strip_cache.get_or_insert_with(|| WideStripCache {
+        // The build validated the cache before it captured any strips.
+        let mut cache = self.wide_strip_cache.take().unwrap_or_else(|| WideStripCache {
             inputs,
             level,
             entries: Vec::new(),
         });
-        let mut evicted = Vec::new();
         for (reader_key, set) in items {
             for (side, strip) in set.0.into_iter().enumerate() {
                 let Some(mut strip) = strip else { continue };
@@ -7554,15 +7575,13 @@ impl Gpu {
                     .iter_mut()
                     .find(|e| e.reader_key == reader_key && e.side == side)
                 {
-                    evicted.push(std::mem::replace(old, entry).strip.patch);
+                    self.recycle_halo_prefix(std::mem::replace(old, entry).strip.patch);
                 } else {
                     cache.entries.push(entry);
                 }
             }
         }
-        for patch in evicted {
-            self.recycle_halo_prefix(patch);
-        }
+        self.wide_strip_cache = Some(cache);
     }
 
     fn take_cached_wide_strip(&mut self, job: &ClampStripJob) -> Option<HaloClampStrip> {
@@ -7601,6 +7620,7 @@ impl Gpu {
         }
     }
 
+    #[inline(never)]
     fn abort_wide_blur(&mut self) {
         match self.wide_blur.take() {
             Some(WideBlurState::Building(mut b)) => {
@@ -7680,26 +7700,10 @@ impl Gpu {
             self.trim_wide_memory(est);
             self.reserve(est, 0, "wide blur capture")?;
         }
-        self.reader_halo = Some(ReaderHalo {
-            capture: None,
-            strip_capture: None,
-            wide_capture: false,
-            wide_targets: plan.targets.clone(),
-            wide_last: plan.targets.last().copied(),
-            wide_done: false,
-            native_prog_cutover: f32::INFINITY,
-            native_unif_cutover: f32::INFINITY,
-            downstream_readers: plan.downstream_readers.clone(),
-            downstream_mid_readers: Vec::new(),
-            coarse_post_scopes: Vec::new(),
-            inside_coarse_post_scope: 0,
-            post_scopes: HaloMap::new(),
-            prefixes: HaloMap::new(),
-            blurred: HaloMap::new(),
-            progressive_mid: HaloMap::new(),
-            progressive_far: HaloMap::new(),
-            clamp_strips: HaloMap::new(),
-        });
+        let mut halo = ReaderHalo::new(plan.downstream_readers.clone());
+        halo.wide_targets = plan.targets.clone();
+        halo.wide_last = plan.targets.last().copied();
+        self.reader_halo = Some(halo);
         let offset = (-cap_d2_origin.0, -cap_d2_origin.1);
         build.pending_strips.clear();
         for job in self.plan_clamp_strips(&plan.clamp_clips, 2, offset) {
@@ -7778,17 +7782,26 @@ impl Gpu {
     /// paused at `self.deadline_ms`, or `Err` after tearing down cleanly.
     /// Reclaims tile pages without touching the frame already composed from them.
     #[inline(never)]
-    fn trim_wide_memory(&mut self, work: usize) {
-        self.drop_overview_page();
+    fn trim_wide_memory(&mut self, work: usize) -> bool {
         let strips = self.wide_strip_cache.take();
         self.trim_transient();
-        let tile_bytes = self
-            .budget
-            .saturating_sub(self.bytes_beside_tiles() + self.readbacks.bytes.get() + work);
-        self.fit_tiles(tile_bytes);
         self.wide_strip_cache = strips;
+        let occupied = self.bytes_beside_tiles() + self.readbacks.bytes.get() + work;
+        let Some(tile_bytes) = self.budget.checked_sub(occupied) else {
+            return false;
+        };
+        // Pages can only be removed from the end. Leave the overview and pages the
+        // current plan depends on available for the next composite.
+        if tile_bytes < self.wide_pinned_bytes() {
+            return false;
+        }
+        if tile_bytes < self.pages.len() * self.page_bytes() {
+            self.fit_tiles(tile_bytes);
+        }
+        true
     }
 
+    #[inline(never)]
     fn recycle_wide_build(&mut self, build: &WideBlurBuild) {
         if let Some(mut halo) = self.reader_halo.take() {
             let offset = (-(build.plan.cap_grid.x0 / 2), -(build.plan.cap_grid.y0 / 2));
@@ -7804,11 +7817,14 @@ impl Gpu {
         let Some(WideBlurState::Building(mut build)) = self.wide_blur.take() else {
             return Ok(matches!(self.wide_blur, Some(WideBlurState::Ready(_))));
         };
+        self.wide_retry_pixels = None;
         loop {
-            if !build.initialized {
-                self.init_wide_blur_build(&mut build)?;
-            }
-            match self.advance_wide_blur(store, &mut build, allow_yield, stats) {
+            let start = if build.initialized {
+                Ok(())
+            } else {
+                self.init_wide_blur_build(&mut build)
+            };
+            match start.and_then(|_| self.advance_wide_blur(store, &mut build, allow_yield, stats)) {
                 Ok(false) => {
                     self.wide_blur = Some(WideBlurState::Building(build));
                     return Ok(false);
@@ -7816,12 +7832,20 @@ impl Gpu {
                 Ok(true) => break,
                 Err(e) => {
                     self.recycle_wide_build(&build);
-                    if e.code != ErrorCode::Limit || build.retried {
+                    let Some(shortfall) = self.memory_limit_shortfall(&e) else {
+                        return Err(e);
+                    };
+                    let room = self
+                        .wide_blur_limits(build.inputs.generation, Some(build.plan.level))
+                        .mem_pixels;
+                    let idle = (self.pages.len() * self.page_bytes()).saturating_sub(self.wide_pinned_bytes());
+                    // Replaying the walk needs the observed peak, less idle pages we can
+                    // release. Room already accounts for readbacks still in flight.
+                    let work = (room * WIDE_BLUR_BYTES_PER_PIXEL + shortfall).saturating_sub(idle);
+                    if build.retried || !self.trim_wide_memory(work) {
+                        self.wide_retry_pixels = Some(work.div_ceil(WIDE_BLUR_BYTES_PER_PIXEL).max(room + 1));
                         return Err(e);
                     }
-                    // An isolated layer or reader can exceed the estimate. The composed frame
-                    // owns the pixels on screen, so free its idle pages for one retry.
-                    self.trim_wide_memory(self.budget);
                     build.initialized = false;
                     build.retried = true;
                     build.failed_strip_readers.clear();
@@ -7894,18 +7918,8 @@ impl Gpu {
                 let result = self.finish_whole_pass(pass, build.inputs.generation);
                 self.swap_halo_reader_planes(true);
                 let drawn = result?;
-                stats.encode_ms += drawn.encode_ms;
-                stats.render_ms += drawn.render_ms;
-                stats.prepare_masks_ms += drawn.prepare_masks_ms;
-                stats.vello_render_ms += drawn.vello_render_ms;
-                stats.reader_ms += drawn.reader_ms;
-                stats.shadow_ms += drawn.shadow_ms;
-                stats.submit_ms += drawn.submit_ms;
+                Self::accumulate_reader_stats(stats, &drawn);
                 stats.draws += drawn.draws;
-                stats.vello_renders += drawn.vello_renders;
-                stats.bg_blur_ops += drawn.bg_blur_ops;
-                stats.shadow_ops += drawn.shadow_ops;
-                stats.shadow_hits += drawn.shadow_hits;
                 Ok(true)
             }
             result => {
@@ -8521,6 +8535,7 @@ impl Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn draw_whole_pass(
         &mut self,
         store: &Store,
@@ -9643,7 +9658,11 @@ impl Gpu {
                 // frame beneath it even if the rough jobs are scheduled to cover every tile.
                 job.direct = !direct_sliced && late.iter().any(|l| l.key == job.key && !l.rough);
             }
-            let comp = if let Some(holes) = slice_holes.take() {
+            let covered = self
+                .direct_motion
+                .as_ref()
+                .and_then(|m| (direct_moving && !m.covered.is_empty()).then_some(m.covered));
+            let mut comp = if let Some(holes) = slice_holes.take() {
                 Composite {
                     exact: false,
                     complete: false,
@@ -9655,6 +9674,9 @@ impl Gpu {
                 self.heal_unbacked_tiles();
                 self.tiles.compose(&plan, plan_last)
             };
+            if covered.is_some() {
+                comp.under.append(&mut comp.scaled);
+            }
             stats.exact = comp.exact;
             // A sliced frame counts what it leaves for later itself (below).
             stats.pending = if direct_sliced { 0 } else { comp.pending };
@@ -9668,11 +9690,7 @@ impl Gpu {
             let fuse_present = late.is_empty() && selection.is_none();
             present_encoder = self.composite(&comp, dst, background, w, h, !fuse_present, &mut stats)?;
             stats.render_ms += now() - t1;
-            let direct_target = self
-                .direct_motion
-                .as_ref()
-                .filter(|m| direct_moving && !m.covered.is_empty())
-                .map_or(TileTarget::Scratch, |m| TileTarget::ScratchExcept(m.covered));
+            let direct_target = covered.map_or(TileTarget::Scratch, TileTarget::ScratchExcept);
             for (n, job) in late.iter().enumerate() {
                 // A moving frame's rough tiles stop at the pass cap (the first always goes).
                 if job.rough
@@ -12073,14 +12091,13 @@ impl Gpu {
             // Refined tiles beneath anything drawn since, of any level, the longest drawn first
             // (`Composite::beneath`; the overview's by slot), then the overview's current tiles
             // over them.
-            quads.extend(comp.beneath.iter().filter_map(|sc| {
+            quads.extend(comp.beneath.iter().chain(&comp.under).filter_map(|sc| {
                 if sc.slot >= crate::tiles::OVERVIEW_SLOT {
                     overview_quad(sc)
                 } else {
                     page_quad(sc)
                 }
             }));
-            quads.extend(comp.under.iter().filter_map(overview_quad));
             if let Some(m) = comp.base
                 && let Some(l) = self.last
                 && self

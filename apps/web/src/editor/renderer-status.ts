@@ -87,6 +87,23 @@ export function showCanvasRendererChip(
   );
 }
 
+/**
+ * The engine is the default, so the chip stays out of the way while it draws normally.
+ * It shows when someone chose a renderer (`?renderer=` in this tab, or a browser preference),
+ * and whenever the page draws with Canvas instead, so a fallback is never silent.
+ */
+export function showRendererChip(
+  status: RendererStatus,
+  selection: RendererSelection,
+  policy: RendererPolicy | null,
+): boolean {
+  if (!status.switchOn) return showCanvasRendererChip(selection, policy);
+  if (selection.source === "url" || selection.source === "session" || selection.source === "local")
+    return true;
+  if (status.active === "engine") return false;
+  return status.reason.kind !== "starting" && status.reason.kind !== "recovering";
+}
+
 const FEATURE_LABELS: Record<string, string> = {
   shadow: "shadow",
   layerBlur: "layer blur",

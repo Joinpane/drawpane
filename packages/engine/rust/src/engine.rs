@@ -1628,20 +1628,16 @@ impl Engine {
         } else {
             WideRefusal::All
         };
-        let retry_pixels = self.wide_refusal_for(view, size).map_or_else(
-            || {
-                let level = crate::tiles::Level::of(view).map(|(l, _)| l);
-                let room = self
-                    .gpu
-                    .as_ref()
-                    .expect("GPU attached")
-                    .wide_blur_limits(self.generation, level);
-                // Retry after enough room for one more MiB of capture work is available.
-                room.mem_pixels
-                    .saturating_add((1 << 20) / crate::gpu::WIDE_BLUR_BYTES_PER_PIXEL)
-            },
-            |c| c.retry_pixels,
-        );
+        let retry_pixels = if cache {
+            self.gpu
+                .as_mut()
+                .expect("GPU attached")
+                .wide_retry_pixels
+                .take()
+                .unwrap_or(usize::MAX)
+        } else {
+            self.wide_refusal_for(view, size).map_or(usize::MAX, |c| c.retry_pixels)
+        };
         let view_bits = view.as_coeffs().map(f64::to_bits);
         self.wide_refused = Some(WideRefused {
             generation: self.generation,
@@ -1843,7 +1839,7 @@ impl Engine {
             {
                 (Some(c.halo), None, None, c.wide_degraded)
             } else {
-                let req_wide = (plan_viewport && !options.moving).then(|| {
+                let req_wide = (plan_viewport && !options.moving && !self.store.readers().is_empty()).then(|| {
                     let level = crate::tiles::Level::of(view).map(|(l, _)| l);
                     self.gpu
                         .as_ref()
