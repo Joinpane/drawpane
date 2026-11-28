@@ -9028,10 +9028,14 @@ impl Gpu {
                 return self.finish_frame(self.cur.expect("a covered moving frame"), stats, t0, submits0, None);
             }
         }
-        // A moving present can fill uncovered tiles within the normal motion budget. Use the
-        // slot-backed path whenever the planner found a slot, so nearby pans can reuse it.
+        // Retain small working sets for reuse across pans. Reader views larger than a motion
+        // batch can fill holes without a resumable reader walk for each exposed tile.
         let wants_motion_tiles = options.moving && budget_ms >= 1.0 && selection.is_none();
-        let rough_fill = wants_motion_tiles && plan.jobs.iter().any(|j| j.direct && j.must);
+        let rough_readers =
+            wants_motion_tiles && plan.visible.len() > DIRECT_MOVING_TILES && !store.readers().is_empty();
+        let rough_job =
+            |job: &crate::tiles::Job| job.direct || (rough_readers && job.must && job.key.level == plan.level);
+        let rough_fill = wants_motion_tiles && plan.jobs.iter().any(|j| j.must && rough_job(j));
         let composite_only = options.budget_ms < 0.0
             && if motion_present {
                 !wants_motion_tiles || !plan.jobs.iter().any(|j| j.must)
@@ -9041,7 +9045,8 @@ impl Gpu {
                         && !plan.direct
                         && (self.pending_tile.is_some() || !plan.jobs.iter().any(|j| j.direct)))
             };
-        if !composite_only && (selection.is_some() || plan.direct || budget_ms <= 0.0) {
+        if !composite_only && (selection.is_some() || plan.direct || (rough_readers && rough_fill) || budget_ms <= 0.0)
+        {
             self.abort_pending_tile();
         }
         let mut stats = DrawStats {
@@ -9302,9 +9307,9 @@ impl Gpu {
                     must_drawn += 1;
                     continue;
                 }
-                if job.direct {
-                    // Jobs without a slot draw over the composite. These are rough during
-                    // motion so a direct draw cannot turn into an unbounded reader replay.
+                if rough_job(job) {
+                    // Draw over the composite. During motion this stays rough so a direct
+                    // draw cannot turn into an unbounded reader replay.
                     if motion_capped && late.len() >= DIRECT_MOVING_TILES {
                         self.tiles.mark_unpainted(job.key);
                         unfinished_must = true;
