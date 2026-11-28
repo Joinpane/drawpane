@@ -8991,6 +8991,7 @@ impl Gpu {
         let selection = self.tiles.drag_prepare(&mut plan, drag.map(DragFrame::input).as_ref());
         let direct_wide_gen = wide_plan.map(|_| generation);
         let same_view = last.is_some_and(|l| l.view == view && l.size == (w, h));
+        let same_inputs = self.shown.is_some_and(|(g, bg, _)| g == generation && bg == bg_bits);
         let continues_direct = self.direct_slices.as_ref().is_some_and(|s| {
             same_view
                 && s.bg == bg_bits
@@ -9000,24 +9001,32 @@ impl Gpu {
                 && self.cur == Some(s.frame)
                 && self.screen.standin.is_none()
         });
-        if motion_present
-            && continues_direct
-            && let Some(s) = self.direct_slices.as_ref()
-            && let Some((shown_generation, _, exact)) = self.shown
-            && shown_generation == generation
-        {
-            let pending = plan.visible.len().saturating_sub(s.done.len()) as u32;
-            let exact = exact && pending == 0;
-            let stats = DrawStats {
-                direct: true,
-                plan: if exact { 2 } else { 1 },
-                exact,
-                standin: !exact,
-                pending,
-                reduced: s.reduced.len() as u32,
-                ..DrawStats::default()
-            };
-            return self.finish_frame(s.frame, stats, t0, submits0, None);
+        if options.moving && selection.is_none() && same_view && same_inputs && self.screen.standin.is_none() {
+            let slice = self
+                .direct_slices
+                .as_ref()
+                .filter(|_| motion_present && continues_direct);
+            if slice.is_some() || self.direct_motion.as_ref().is_some_and(|m| m.pending.is_empty()) {
+                // This frame already covers the view. Replanning can change the tile path as
+                // scratch fills and empties, so keep the pixels until they can be refined.
+                let (pending, reduced) = slice.map_or((1, 0), |s| {
+                    (
+                        plan.visible.len().saturating_sub(s.done.len()) as u32,
+                        s.reduced.len() as u32,
+                    )
+                });
+                let exact = pending == 0 && self.shown.is_some_and(|(_, _, exact)| exact);
+                let stats = DrawStats {
+                    direct: true,
+                    plan: if exact { 2 } else { 1 },
+                    exact,
+                    standin: !exact,
+                    pending,
+                    reduced,
+                    ..DrawStats::default()
+                };
+                return self.finish_frame(self.cur.expect("a covered moving frame"), stats, t0, submits0, None);
+            }
         }
         // A moving present may fill holes with bounded stand-ins. Only a verified, still
         // present can start exact direct tiles.
@@ -9447,7 +9456,6 @@ impl Gpu {
             // exact cache. That frame may already have advanced `last` when motion resumes.
             // Fill the newly exposed edge first. Within the same view, work through the
             // list once so a pass cap cannot strand the tiles furthest from the centre.
-            let same_inputs = self.shown.is_some_and(|(g, bg, _)| g == generation && bg == bg_bits);
             if !same_view || !same_inputs || self.direct_motion.is_none() {
                 let overlap = last.map_or(Rect::ZERO, |l| {
                     (view * l.view.inverse()).transform_rect_bbox(Rect::new(
@@ -9516,7 +9524,7 @@ impl Gpu {
             } else if direct_moving && !waiting.is_empty() {
                 self.motion_starved.hungry(now());
             }
-        } else if !motion_present {
+        } else if !options.moving || !same_view || !same_inputs {
             self.direct_motion = None;
         }
         // A sliced frame (`DirectSlices`) goes on from the frame shown when that's its last
@@ -9717,8 +9725,11 @@ impl Gpu {
                 } else {
                     or_standin!(drawn)
                 };
-                if direct_moving && let Some(motion) = self.direct_motion.as_mut() {
-                    motion.pending.remove(0);
+                if job.rough
+                    && let Some(motion) = self.direct_motion.as_mut()
+                    && let Some(i) = motion.pending.iter().position(|k| *k == job.key)
+                {
+                    motion.pending.remove(i);
                 }
                 if job.rough && job.direct {
                     self.tiles.mark_painted(job.key);
