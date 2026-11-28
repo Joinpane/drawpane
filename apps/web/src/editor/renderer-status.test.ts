@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   type ActiveRendererStatus,
   formatRendererReason,
+  type RendererStatus,
   rendererChipLabel,
+  showRendererChip,
 } from "./renderer-status";
+import type { RendererSelection } from "./renderer-switch";
 
 const webGpu: ActiveRendererStatus = {
   switchOn: true,
@@ -39,6 +42,55 @@ describe("renderer status text", () => {
     expect(rendererChipLabel(off)).toBe("Engine · WebGPU · Compute off");
     expect(formatRendererReason(off)).toBe(
       "Drawing with WebGPU. Compute is off for this session, so Vello GPU draws instead: compute buffers still overflowed after growing",
+    );
+  });
+});
+
+describe("renderer chip visibility", () => {
+  const policy = { defaultRenderer: "engine", forceCanvas: false } as const;
+  const byDefault: RendererSelection = { choice: "engine", source: "instance-default" };
+  const fallback = (reason: Extract<RendererStatus, { active: "canvas" }>["reason"]) =>
+    ({ switchOn: true, choice: "engine", active: "canvas", reason }) as const;
+
+  it("hides while the default engine draws", () => {
+    expect(showRendererChip(webGpu, byDefault, policy)).toBe(false);
+    expect(showRendererChip({ ...webGpu, limit: "too big" }, byDefault, policy)).toBe(false);
+    expect(showRendererChip(fallback({ kind: "starting" }), byDefault, policy)).toBe(false);
+    expect(showRendererChip(fallback({ kind: "recovering" }), byDefault, policy)).toBe(false);
+  });
+
+  it("shows when the URL, this tab or this browser picked an engine", () => {
+    for (const source of ["url", "session", "local"] as const) {
+      expect(showRendererChip(webGpu, { choice: "engine-webgl", source }, policy)).toBe(true);
+      expect(
+        showRendererChip(fallback({ kind: "starting" }), { choice: "engine", source }, policy),
+      ).toBe(true);
+    }
+  });
+
+  it("shows whenever the engine falls back to Canvas", () => {
+    expect(showRendererChip(fallback({ kind: "no-webgpu" }), byDefault, policy)).toBe(true);
+    expect(showRendererChip(fallback({ kind: "error", message: "lost" }), byDefault, policy)).toBe(
+      true,
+    );
+    expect(
+      showRendererChip(fallback({ kind: "unsupported", features: ["glass"] }), byDefault, policy),
+    ).toBe(true);
+  });
+
+  it("keeps the Canvas rules when Canvas was chosen", () => {
+    const off = { switchOn: false } as const;
+    expect(showRendererChip(off, { choice: "canvas", source: "server" }, policy)).toBe(true);
+    expect(showRendererChip(off, { choice: "canvas", source: "url" }, policy)).toBe(true);
+    expect(
+      showRendererChip(
+        off,
+        { choice: "canvas", source: "url" },
+        { ...policy, defaultRenderer: null },
+      ),
+    ).toBe(false);
+    expect(showRendererChip(off, { choice: "canvas", source: "settings-unavailable" }, null)).toBe(
+      true,
     );
   });
 });

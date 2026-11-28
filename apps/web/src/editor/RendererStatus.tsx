@@ -8,7 +8,7 @@ import { useEditor } from "./hooks";
 import {
   formatRendererReason,
   rendererChipLabel,
-  showCanvasRendererChip,
+  showRendererChip,
   useRendererStatus,
 } from "./renderer-status";
 import { rendererPolicy, rendererSelection, switchBrowserRenderer } from "./renderer-switch";
@@ -20,7 +20,7 @@ export function RendererStatus() {
   const buttonRef = useRef<HTMLButtonElement>(null);
   const selection = rendererSelection();
   const policy = rendererPolicy();
-  const visible = status.switchOn || showCanvasRendererChip(selection, policy);
+  const visible = showRendererChip(status, selection, policy);
 
   useEffect(() => {
     if (!visible && open) setOpen(false);
