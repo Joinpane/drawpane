@@ -2012,20 +2012,21 @@ impl TileCache {
     /// A lower-resolution tile for newly exposed content. The normal slot eviction policy
     /// can reclaim a tile outside the presented coverage.
     pub fn retained_camera_job(&mut self, view: Affine, gap: Rect, source_scale: f64) -> Option<Job> {
-        self.retained_camera_job_among(view, &[gap], source_scale, &HashSet::new())
+        self.retained_camera_job_among(view, &[gap], source_scale, &HashSet::new(), &HashSet::new())
     }
 
     /// The first tile, in gap then grid order, that drawing could still improve: every
-    /// gap fragment is walked, and tiles the caller already refused for this camera
-    /// (`refused`), tiles drawn at full detail since (repeating them cannot improve
-    /// them), and tiles no slot can hold are skipped, so one refused tile never starves
-    /// the fragments behind it.
+    /// gap fragment is walked, and tiles the caller already refused (`refused` for this
+    /// camera, `halo_refused` for this generation), tiles drawn at full detail since
+    /// (repeating them cannot improve them), and tiles no slot can hold are skipped,
+    /// so one refused tile never starves the fragments behind it.
     pub fn retained_camera_job_among(
         &mut self,
         view: Affine,
         gaps: &[Rect],
         source_scale: f64,
         refused: &HashSet<TileKey>,
+        halo_refused: &HashSet<TileKey>,
     ) -> Option<Job> {
         if gaps.is_empty() {
             return None;
@@ -2057,7 +2058,7 @@ impl TileCache {
             for j in j0 as i32..=j1 as i32 {
                 for i in i0 as i32..=i1 as i32 {
                     let key = TileKey { level: id, i, j };
-                    if refused.contains(&key) {
+                    if refused.contains(&key) || halo_refused.contains(&key) {
                         continue;
                     }
                     let blocked = match self.tiles.get(&key) {
@@ -2511,19 +2512,26 @@ mod tests {
             "the first gap alone offers nothing drawable"
         );
         let next = cache
-            .retained_camera_job_among(view, &[first, far], 1.0, &HashSet::new())
+            .retained_camera_job_among(view, &[first, far], 1.0, &HashSet::new(), &HashSet::new())
             .expect("the far gap must still offer a job");
         assert_eq!((next.key.i, next.key.j), (2, 0), "the far gap's first tile");
         // A tile the caller refused for this camera is skipped for its neighbour.
         let refused = HashSet::from([next.key]);
         let neighbour = cache
-            .retained_camera_job_among(view, &[first, far], 1.0, &refused)
+            .retained_camera_job_among(view, &[first, far], 1.0, &refused, &HashSet::new())
             .expect("the refused tile's neighbour must still offer a job");
+        assert_eq!((neighbour.key.i, neighbour.key.j), (3, 0));
+        // A tile refused for its reader halo is skipped the same way, whichever of
+        // the caller's two sets holds it.
+        let halo_refused = HashSet::from([next.key]);
+        let neighbour = cache
+            .retained_camera_job_among(view, &[first, far], 1.0, &HashSet::new(), &halo_refused)
+            .expect("the halo-refused tile's neighbour must still offer a job");
         assert_eq!((neighbour.key.i, neighbour.key.j), (3, 0));
         let refused = HashSet::from([next.key, neighbour.key]);
         assert!(
             cache
-                .retained_camera_job_among(view, &[first, far], 1.0, &refused)
+                .retained_camera_job_among(view, &[first, far], 1.0, &refused, &HashSet::new())
                 .is_none(),
             "once every tile is blocked or refused, nothing is left to improve"
         );

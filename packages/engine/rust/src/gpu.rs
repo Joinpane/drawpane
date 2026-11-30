@@ -1859,13 +1859,21 @@ pub struct Gpu {
     input_view: Option<([u64; 6], (u32, u32))>,
     /// The camera and size of the retained-source composite on screen.
     retained_camera_view: Option<Last>,
-    /// Tiles a held retained camera already refused (reader halo past the limit, a
-    /// bake that hit a limit, no slot to hold it), so the hold skips them for the
-    /// tiles behind them and never retries one. Keyed by the camera, size and
-    /// generation they were refused for (`retained_refused_at`): a new camera
-    /// starts with an empty set.
+    /// Tiles a held retained camera already refused because no slot could hold the
+    /// drawn tile or its bake hit a limit, so the hold skips them for the tiles
+    /// behind them and never retries one. Keyed by the camera, size and generation
+    /// they were refused for (`retained_refused_at`): a new camera starts with an
+    /// empty set.
     retained_refused: HashSet<TileKey>,
     retained_refused_at: Option<([u64; 6], (u32, u32), u64)>,
+    /// Tiles refused for their reader halo: whether a tile's readers fit the halo
+    /// limit depends only on the tile, the document and the limit, not on the
+    /// camera, so these are keyed by generation and limit alone
+    /// (`retained_halo_refused_key`) and survive camera changes. A pinch moves the
+    /// camera every frame; re-probing them per frame re-walked every visible
+    /// reader for nothing.
+    retained_halo_refused: HashSet<TileKey>,
+    retained_halo_refused_key: Option<(u64, u32)>,
     overview_page: Option<OverviewPage>,
     /// Tile cooperatively paused mid-walk so no single frame stalls past its CPU budget.
     pending_tile: Option<PendingTile>,
@@ -2826,6 +2834,8 @@ impl Gpu {
             retained_camera_view: None,
             retained_refused: HashSet::new(),
             retained_refused_at: None,
+            retained_halo_refused: HashSet::new(),
+            retained_halo_refused_key: None,
             overview_page: None,
             pending_tile: None,
             pending_whole: None,
@@ -8908,21 +8918,29 @@ impl Gpu {
             let source_scale = last.view.as_coeffs()[0];
             let inputs = Self::inputs(store, generation, background);
             let deadline = t0 + self.walk_budget_ms(budget_ms);
-            // Refusals belong to the camera they were refused for: a moved camera
-            // starts over, and this camera never retries one.
+            // Slot and bake-limit refusals belong to the camera they were refused
+            // for: a moved camera starts over, and this camera never retries one.
+            // Halo refusals belong to the generation: they survive camera changes.
             let refused_at = (view.as_coeffs().map(f64::to_bits), size, generation);
             if self.retained_refused_at != Some(refused_at) {
                 self.retained_refused.clear();
                 self.retained_refused_at = Some(refused_at);
             }
+            if self.retained_halo_refused_key != Some((generation, store.limits.halo)) {
+                self.retained_halo_refused.clear();
+                self.retained_halo_refused_key = Some((generation, store.limits.halo));
+            }
             // One refused tile must not end the hold for the gaps behind it: skip it
-            // and offer the next tile, in this call and in every later one at this
-            // camera. At most one tile slice starts per call, as before.
+            // and offer the next tile, in this call and in every later one the
+            // refusal covers. At most one tile slice starts per call, as before.
             let mut refused_now = 0;
-            while let Some(job) =
-                self.tiles
-                    .retained_camera_job_among(view, &gaps, source_scale, &self.retained_refused)
-            {
+            while let Some(job) = self.tiles.retained_camera_job_among(
+                view,
+                &gaps,
+                source_scale,
+                &self.retained_refused,
+                &self.retained_halo_refused,
+            ) {
                 match self.step_retained_tile(store, &job, inputs, background, deadline, &halo_for_tile, &mut stats) {
                     Ok(Some(TileStep::Paused)) => {
                         stats.pending = 1;
@@ -8936,15 +8954,25 @@ impl Gpu {
                         (under, gaps) = self.retained_cover(view, paint, base);
                         stats.pending = u32::from(
                             self.tiles
-                                .retained_camera_job_among(view, &gaps, source_scale, &self.retained_refused)
+                                .retained_camera_job_among(
+                                    view,
+                                    &gaps,
+                                    source_scale,
+                                    &self.retained_refused,
+                                    &self.retained_halo_refused,
+                                )
                                 .is_some(),
                         );
                         break;
                     }
-                    // The reader halo is past the limit, the bake hit a limit, or no
-                    // slot could hold the drawn tile: remember the refusal for this
-                    // camera and offer the next tile instead of ending the hold.
-                    Ok(Some(TileStep::NoSlot)) | Ok(None) => {
+                    // The reader halo is past the limit: remember it for the
+                    // generation and offer the next tile instead of ending the hold.
+                    Ok(None) => {
+                        self.retained_halo_refused.insert(job.key);
+                    }
+                    // The bake hit a limit, or no slot could hold the drawn tile:
+                    // remember the refusal for this camera and offer the next tile.
+                    Ok(Some(TileStep::NoSlot)) => {
                         self.retained_refused.insert(job.key);
                     }
                     Err(error) if error.code == ErrorCode::Limit => {
@@ -8953,9 +8981,10 @@ impl Gpu {
                     Err(error) => return Some(Err(error)),
                 }
                 refused_now += 1;
-                if refused_now >= 64 {
-                    // Plenty is still unprobed: the hold continues on the next call,
-                    // which resumes past every refusal remembered so far.
+                if refused_now >= 64 || now() >= deadline {
+                    // Plenty is still unprobed, or this call is out of time: the hold
+                    // continues on the next call, which resumes past every refusal
+                    // remembered so far.
                     stats.pending = 1;
                     break;
                 }
