@@ -1913,9 +1913,9 @@ impl TileCache {
         let t = f64::from(self.tile);
         let mut exact = Vec::new();
         let mut coarse = Vec::new();
-        const LEVEL_VISITS: usize = 64;
+        const GRID_LOOKUPS: i64 = 64;
         let mut candidates = Vec::new();
-        'levels: for l in levels {
+        for l in levels {
             let grid = l.level.grid();
             let to_grid = grid * to_page;
             let uncovered = missing.iter().copied().reduce(|a, b| a.union(b)).expect("coverage gap");
@@ -1944,9 +1944,9 @@ impl TileCache {
                     e.current() && e.exact && !e.reduced,
                 ))
             };
-            // Each level has its own bound. For a sparse span, count only resident tiles
-            // that can cover the gaps. A fine level cannot consume a coarser level's scan.
-            if count <= LEVEL_VISITS as i64 {
+            // Small spans can look up every cell. For wider spans the resident cache bounds
+            // the scan, so all eligible tiles can contribute even on a large canvas.
+            if count <= GRID_LOOKUPS {
                 for j in j0..=j1 {
                     for i in i0..=i1 {
                         let key = TileKey { level: l.id, i, j };
@@ -1962,10 +1962,6 @@ impl TileCache {
                         && (j0..=j1).contains(&key.j)
                         && let Some(tile) = candidate(key, entry)
                     {
-                        if candidates.len() == LEVEL_VISITS {
-                            candidates.clear();
-                            continue 'levels;
-                        }
                         // Match grid order so the first gap and its cold job are stable.
                         let at = candidates.partition_point(|(k, _, _)| (k.j, k.i) < (key.j, key.i));
                         candidates.insert(at, tile);
@@ -2408,6 +2404,24 @@ mod tests {
         assert_eq!(under[0].dst, Rect::new(0.0, 0.0, 48.0, 48.0));
         assert_eq!(under[1].dst, Rect::new(0.0, 0.0, 12.0, 12.0));
         assert!(gap.is_some());
+    }
+
+    #[test]
+    fn a_dense_retained_level_covers_the_gap_with_more_than_64_tiles() {
+        let mut cache = TileCache::new(48, 128);
+        cache.begin([0.0; 4], 0);
+        let level = cache.level_id(Level::ladder(4.0), false);
+        for j in 0..8 {
+            for i in 0..16 {
+                let key = TileKey { level, i, j };
+                let slot = cache.slot_for(key).unwrap();
+                cache.drawn(key, slot, true, true, false);
+            }
+        }
+        let paint = Rect::new(0.0, 0.0, 192.0, 96.0);
+        let (under, gap) = cache.retained_camera_cover(Affine::IDENTITY, paint, Rect::ZERO, 128, false);
+        assert_eq!(under.len(), 128);
+        assert!(gap.is_none());
     }
 
     #[test]

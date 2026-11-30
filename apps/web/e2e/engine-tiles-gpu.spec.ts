@@ -59,7 +59,7 @@ type Frame = {
   repeat?: number;
   comparePrevious?: boolean;
   freshReference?: boolean;
-  cardRegions?: [left: number, top: number, width: number, height: number][];
+  compareRegions?: [left: number, top: number, width: number, height: number][];
 };
 
 /** A square of `size` page units filled with `color`, as a fresh list or a patch on `base`. */
@@ -977,9 +977,9 @@ async function sample(
                 Math.abs(pixels.length - reference.length),
               )
             : null;
-          const cardErrors =
+          const regionErrors =
             reference &&
-            frame.cardRegions?.map(([left, top, w, h]) => {
+            frame.compareRegions?.map(([left, top, w, h]) => {
               let error = 0;
               for (let y = top; y < top + h; y++) {
                 for (let x = left; x < left + w; x++) {
@@ -1004,7 +1004,7 @@ async function sample(
             attempts,
             maxMs: Math.round(maxMs * 10) / 10,
             differingBytes,
-            cardErrors,
+            regionErrors,
             bytes: pixels.length,
             pixel: [...pixels.subarray(at, at + 4)],
           });
@@ -1246,7 +1246,7 @@ for (const build of ["browser", "webgl"] as const) {
         budget: -1,
       }));
       const zoomed = { ...rest, camera: cameraAt(0.55) };
-      const cardRegions: NonNullable<Frame["cardRegions"]> = [];
+      const cardRegions: NonNullable<Frame["compareRegions"]> = [];
       for (const x of [100, 700, 1300]) {
         for (const y of [60, 460, 860]) {
           cardRegions.push([
@@ -1265,7 +1265,7 @@ for (const build of ["browser", "webgl"] as const) {
           settle,
           { ...settle, aheadBudget: 16, aheadSlices: 40 },
           ...motion,
-          { ...zoomed, budget: 0, freshReference: true, cardRegions },
+          { ...zoomed, budget: 0, freshReference: true, compareRegions: cardRegions },
         ],
         undefined,
         build,
@@ -1277,10 +1277,78 @@ for (const build of ["browser", "webgl"] as const) {
       expect(results[2]?.aheadDrawn).toBeGreaterThan(0);
       expect(results.at(-2)).toMatchObject({ exact: false, presented: true, plan: 1 });
       expect(reference?.exact).toBe(true);
-      expect(reference?.cardErrors).toHaveLength(9);
-      for (const error of reference?.cardErrors ?? []) {
-        expect(error, `card RGB errors: ${reference?.cardErrors?.join(", ")}`).toBeLessThan(12);
+      expect(reference?.regionErrors).toHaveLength(9);
+      for (const error of reference?.regionErrors ?? []) {
+        expect(error, `card RGB errors: ${reference?.regionErrors?.join(", ")}`).toBeLessThan(12);
       }
+    });
+
+    test("zooming out keeps dense cached glass coverage on a Retina-sized viewport", async ({
+      page,
+    }) => {
+      test.setTimeout(180_000);
+      const cameraAt = (zoom: number, x = 2000, y = 1000): Frame["camera"] => [
+        zoom,
+        512 - x * zoom,
+        320 - y * zoom,
+        2,
+      ];
+      const rest: Frame = {
+        camera: cameraAt(0.5),
+        size: [2048, 1280],
+        pixel: [100, 100],
+        moving: false,
+        budget: 8,
+        editorViewport: true,
+      };
+      const settle = { ...rest, repeatUntilExact: 100 };
+      // Warm the finer level over the page before settling on the middle at half its scale.
+      const warm: Frame[] = [];
+      const ring = { aheadBudget: 16, aheadSlices: 40 };
+      for (const y of [576, 1600]) {
+        for (const x of [768, 1792, 2816, 3584]) {
+          warm.push({
+            ...settle,
+            ...(warm.length > 0 ? ring : {}),
+            camera: cameraAt(1, x, y),
+          });
+        }
+      }
+      const motion: Frame[] = Array.from({ length: 10 }, (_, i) => ({
+        ...rest,
+        camera: cameraAt((1 - (i + 1) * 0.05) / 2),
+        moving: true,
+        budget: -1,
+      }));
+      const results = await sample(
+        page,
+        stripedGlassPage(),
+        [
+          ...warm,
+          { ...settle, ...ring },
+          ...motion,
+          {
+            ...rest,
+            camera: cameraAt(0.25),
+            budget: 0,
+            freshReference: true,
+            compareRegions: [[0, 0, ...rest.size]],
+          },
+        ],
+        undefined,
+        build,
+        [1, 1, 1, 1],
+      );
+      for (const frame of results.slice(0, warm.length + 1)) expect(frame.exact).toBe(true);
+      for (const frame of results.slice(warm.length + 1, -1)) {
+        expect(frame).toMatchObject({ exact: false, presented: true, plan: 1 });
+      }
+      const reference = results.at(-1);
+      expect(reference?.exact).toBe(true);
+      expect(
+        reference?.regionErrors?.[0],
+        "mean RGB error from the exact zoomed-out frame",
+      ).toBeLessThan(3);
     });
 
     test("presentation guard: camera motion under cache pressure", async ({

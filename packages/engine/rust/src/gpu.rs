@@ -8944,7 +8944,23 @@ impl Gpu {
 
     fn retained_camera_frame(&self, view: Affine, size: (u32, u32)) -> Option<usize> {
         let last = self.retained_camera_view?;
-        self.screen.standin.filter(|_| last.view == view && last.size == size)
+        let frame = self.screen.standin?;
+        if last.size != size {
+            return None;
+        }
+        if last.view == view {
+            return Some(frame);
+        }
+        let [scale, _, _, _, x, y] = view.as_coeffs();
+        let [last_scale, _, _, _, last_x, last_y] = last.view.as_coeffs();
+        let zoom_delta = ((scale - last_scale) / last_scale).abs();
+        // The editor snaps translation to device pixels. Also bound actual displacement
+        // across the viewport, since even a tiny scale change can move a distant view.
+        let same_axis = |next: f64, last: f64, extent: u32| {
+            let distance = last.abs().max((f64::from(extent) - last).abs());
+            (next + 0.5).floor() == (last + 0.5).floor() && (next - last).abs() + zoom_delta * distance < 1.0 / 64.0
+        };
+        (zoom_delta <= 1e-6 && same_axis(x, last_x, size.0) && same_axis(y, last_y, size.1)).then_some(frame)
     }
 
     fn repeat_retained_camera(&mut self, frame: usize, stats: DrawStats, t0: f64, submits0: u32) -> Result<DrawStats> {
