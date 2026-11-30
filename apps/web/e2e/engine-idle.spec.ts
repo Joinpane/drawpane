@@ -5,13 +5,17 @@
  * re-check of #224, N1): the camera came to rest, the last moving frame stayed on screen, and
  * the idle slice that found nothing to do ended the loop with the edit unsent.
  */
+import type { Editor } from "@drawpane/editor";
 import { expect, test } from "@playwright/test";
+import type { EngineView } from "../src/editor/engine-view";
+import type { FrameStats } from "../src/editor/frame-stats";
 import { freshInstance } from "./fresh-instance";
 
 test.use({
   launchOptions: {
     args: [
       "--enable-unsafe-webgpu",
+      "--enable-unsafe-swiftshader",
       ...(process.env.ENGINE_CHROME_ARGS ?? "").split(/\s+/).filter(Boolean),
     ],
     ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}),
@@ -134,6 +138,71 @@ test("an edit after the last moving frame is sent while a face is still loading"
     expect(out.end, JSON.stringify(out)).toBeGreaterThan(out.start);
   } finally {
     release();
+    await instance.stop();
+  }
+});
+
+test("a settled moving reader waits for input and refines on pointer-up", async ({ browser }) => {
+  test.skip(!!process.env.E2E_BASE_URL, "Needs its own local instance.");
+  test.setTimeout(120_000);
+  const port = Number(process.env.ENGINE_MOTION_IDLE_PORT ?? 8969);
+  const instance = await freshInstance(browser, { port, inspectorPort: port + 540 });
+  type Debug = {
+    drawpane: Editor;
+    drawpaneEngineView: EngineView;
+    drawpaneFrames: FrameStats;
+  };
+  try {
+    const { page } = instance;
+    await page.setViewportSize({ width: 1000, height: 650 });
+    await page.evaluate(() => {
+      localStorage.setItem("drawpane:debug", "1");
+      localStorage.setItem("drawpane:renderer", "engine");
+      localStorage.setItem("drawpane:engine-present", "readback");
+      localStorage.setItem("drawpane:engine-software", "allow");
+    });
+    await page.getByRole("button", { name: "New file" }).first().click();
+    await page.waitForFunction(() => (window as unknown as Debug).drawpane?.s.status === "live");
+    const point = await page.evaluate(() => {
+      const e = (window as unknown as Debug).drawpane;
+      const pageId = e.s.pageId;
+      if (!pageId) throw new Error("file is missing its page");
+      const id = e.createLayer("rect", { x: 30, y: 30, width: 140, height: 100 }, pageId, {
+        effects: [{ type: "background-blur", radius: 14 }],
+        fills: [{ type: "solid", color: "#ffffff", opacity: 0.4 }],
+      });
+      if (!id) throw new Error("reader was refused");
+      e.select([]);
+      e.zoomTo(1);
+      e.centerOn({ x: 100, y: 80 });
+      const overlay = document.querySelector("[data-canvas-role=overlay]")?.getBoundingClientRect();
+      if (!overlay) throw new Error("missing overlay canvas");
+      const point = e.s.camera.toScreen({ x: 100, y: 80 });
+      return { x: overlay.left + point.x, y: overlay.top + point.y };
+    });
+    await page.waitForFunction(() => {
+      const w = window as unknown as Debug;
+      return w.drawpaneEngineView?.last.n > 0 && w.drawpaneFrames.exact;
+    });
+    await page.mouse.move(point.x, point.y);
+    await page.mouse.down();
+    await page.mouse.move(point.x + 30, point.y);
+    const frames = await page.evaluate(async () => {
+      const w = window as unknown as Debug;
+      const tick = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      const until = performance.now() + 8000;
+      while (!w.drawpane.s.gesture || w.drawpaneEngineView.last.coarse === 0) {
+        if (performance.now() >= until) throw new Error("reader did not start moving");
+        await tick();
+      }
+      const before = w.drawpaneEngineView.last.n;
+      for (let i = 0; i < 8; i++) await tick();
+      return w.drawpaneEngineView.last.n - before;
+    });
+    expect(frames).toBe(0);
+    await page.mouse.up();
+    await page.waitForFunction(() => (window as unknown as Debug).drawpaneFrames.exact);
+  } finally {
     await instance.stop();
   }
 });

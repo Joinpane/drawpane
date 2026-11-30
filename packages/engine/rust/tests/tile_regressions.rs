@@ -699,6 +699,35 @@ fn offscreen_drag_history_is_not_retained_without_a_slot() {
 }
 
 #[test]
+fn a_camera_only_frame_ends_the_inferred_drag() {
+    let mut fresh = W::new(ANY, 1);
+    fresh.reset();
+    fresh.set(1, 0, &solid(0.0, 32.0, 32.0, 1.0));
+    let mut engine = Engine::new(Limits::default());
+    engine.use_cpu_tiles(48, 4);
+    engine.apply(&fresh.finish()).unwrap();
+    let moving = TiledOptions {
+        moving: true,
+        prefetch: false,
+        ..TiledOptions::default()
+    };
+    let origin = camera(1.0, 0.0, 0.0);
+    let panned = camera(1.0, 8.0, 0.0);
+    let zoomed = camera(1.2, 8.0, 0.0);
+
+    for (revision, view) in [(2, origin), (3, panned)] {
+        let mut patch = W::new(revision - 1, revision);
+        patch.transform(1, [1.0, 0.0, 0.0, 1.0, f64::from(revision), 0.0]);
+        engine.apply(&patch.finish()).unwrap();
+        engine.render_cpu_tiled(64, 64, view, [0.0; 4], moving).unwrap();
+        assert_eq!(engine.drag_frame().unwrap().moves, u64::from(revision - 1));
+    }
+
+    engine.render_cpu_tiled(64, 64, zoomed, [0.0; 4], moving).unwrap();
+    assert!(engine.drag_frame().is_none(), "the zoom applied no transform patch");
+}
+
+#[test]
 fn fading_an_ancestor_rechecks_drag_eligibility() {
     let mut parent = Rec::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [128.0; 2]);
     parent.ops.push(Op::Children);

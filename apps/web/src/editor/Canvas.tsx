@@ -671,6 +671,7 @@ export function Canvas({ interaction }: { interaction: Interaction }) {
           exact = false;
           whole = false;
           clearTimeout(settle);
+          settle = 0;
           const seq = ++engineSubmittedFrames;
           timing.submitMotionFrame(seq, r.exact);
           if (timing.motionCapture) {
@@ -721,14 +722,25 @@ export function Canvas({ interaction }: { interaction: Interaction }) {
           // the frame once what it shows is drawn; then the tiles round the view, ahead of a pan.
           // A frame at rest that isn't exact but is settled (text provisional while its faces
           // load, or an async CPU worker frame in flight) waits: their arrival redraws it.
-          if (!r.exact && !(r.settled && !moving)) contentDirty = true;
-          if (moving && (!r.exact || r.ahead)) {
+          const needsRefinement = !r.exact && !r.settled;
+          if (needsRefinement) contentDirty = true;
+          if (moving && (needsRefinement || r.ahead)) {
             contentDirty = true;
             schedule();
-          } else if ((!r.exact && !r.settled) || r.ahead) {
+          } else if (needsRefinement || r.ahead) {
             idleOn = true;
             idleBackground = background;
             postIdle();
+          } else if (moving && !r.exact && !s.gesture && !cameraMotion.current.active) {
+            // No work remains for this moving input. A wheel notch still needs a wakeup at rest.
+            settle = window.setTimeout(
+              () => {
+                settle = 0;
+                contentDirty = true;
+                schedule();
+              },
+              Math.max(0, notchUntil - performance.now()),
+            );
           }
         }
       }

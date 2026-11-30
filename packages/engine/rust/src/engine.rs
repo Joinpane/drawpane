@@ -123,6 +123,8 @@ pub struct Dragging {
     pub split: Option<Split>,
     /// Where it was before the drag began (page units).
     pub start: Option<Rect>,
+    /// The last camera drawn since this drag's most recent transform patch.
+    view: Option<Affine>,
 }
 
 /// A drag as a frame needs it: which, its moves, its split, and where the selection is now and
@@ -353,6 +355,7 @@ impl Engine {
         };
         if let Some(d) = self.dragging.as_mut().filter(|d| &d.ids == ids) {
             d.moves += 1;
+            d.view = None;
             return;
         }
         self.drag_serial += 1;
@@ -371,7 +374,20 @@ impl Engine {
             moves: 1,
             split,
             start,
+            view: None,
         });
+    }
+
+    /// A standalone camera change ends an inferred drag. A fresh transform can arrive with a
+    /// camera change during auto-scroll, so keep the drag until that transform has been drawn.
+    fn drag_frame_at(&mut self, view: Affine) -> Option<DragFrame> {
+        let drag = self.dragging.as_mut()?;
+        if drag.view.is_some_and(|last| last != view) {
+            self.dragging = None;
+            return None;
+        }
+        drag.view = Some(view);
+        self.drag_frame()
     }
 
     /// The drag as this frame needs it: where its selection is now (including any ancestor
@@ -1791,7 +1807,7 @@ impl Engine {
             g.note_input(view, (width, height), options.moving);
         }
         let frame_rect = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
-        let drag = self.drag_frame();
+        let drag = self.drag_frame_at(view);
         let simple_reader_drag =
             options.moving && drag.as_ref().is_some_and(|d| d.split.is_none()) && self.store.nodes.len() <= 512;
         let composite_only = options.budget_ms < 0.0;
@@ -3962,7 +3978,7 @@ impl Engine {
         // A drag: the tiles its selection touches are composited from the page's parts below and
         // above it with the selection drawn afresh between (when that's exact), else drawn at its
         // real position every frame.
-        let drag = self.drag_frame();
+        let drag = self.drag_frame_at(view);
         let selection = tiles
             .cache
             .drag_prepare(&mut plan, drag.as_ref().map(DragFrame::input).as_ref());
