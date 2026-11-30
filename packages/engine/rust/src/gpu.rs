@@ -1859,6 +1859,13 @@ pub struct Gpu {
     input_view: Option<([u64; 6], (u32, u32))>,
     /// The camera and size of the retained-source composite on screen.
     retained_camera_view: Option<Last>,
+    /// Tiles a held retained camera already refused (reader halo past the limit, a
+    /// bake that hit a limit, no slot to hold it), so the hold skips them for the
+    /// tiles behind them and never retries one. Keyed by the camera, size and
+    /// generation they were refused for (`retained_refused_at`): a new camera
+    /// starts with an empty set.
+    retained_refused: HashSet<TileKey>,
+    retained_refused_at: Option<([u64; 6], (u32, u32), u64)>,
     overview_page: Option<OverviewPage>,
     /// Tile cooperatively paused mid-walk so no single frame stalls past its CPU budget.
     pending_tile: Option<PendingTile>,
@@ -2817,6 +2824,8 @@ impl Gpu {
             last_input_ms: 0.0,
             input_view: None,
             retained_camera_view: None,
+            retained_refused: HashSet::new(),
+            retained_refused_at: None,
             overview_page: None,
             pending_tile: None,
             pending_whole: None,
@@ -8847,7 +8856,7 @@ impl Gpu {
         generation: u64,
         background: [f32; 4],
         options: TiledOptions,
-        halo_for_tile: impl FnOnce(Affine, Rect) -> Option<i32>,
+        halo_for_tile: impl Fn(Affine, Rect) -> Option<i32>,
     ) -> Option<Result<DrawStats>> {
         let last = self.last?;
         let shown = self.shown?;
@@ -8888,46 +8897,90 @@ impl Gpu {
         let submits0 = self.submits;
         let mut stats = DrawStats::default();
         self.tiles.begin(background, self.tiles.halo());
-        let (mut under, gap) = self.retained_cover(view, paint, base);
+        let (mut under, mut gaps) = self.retained_cover(view, paint, base);
         // Leave room for the prior composite. A cold tile may use one budgeted slice, while
         // every requested camera still gets a picture from the sources already available.
-        if let Some(gap) = gap
-            && budget_ms > 0.0
-        {
+        let mut drew_tile = false;
+        if !gaps.is_empty() && budget_ms > 0.0 {
             if self.pages.is_empty() && self.pending_tile.is_none() {
                 self.fit_tiles(store.limits.tile_bytes);
             }
             let source_scale = last.view.as_coeffs()[0];
-            if let Some(job) = self.tiles.retained_camera_job(view, gap, source_scale) {
-                let inputs = Self::inputs(store, generation, background);
-                match self.step_retained_tile(
-                    store,
-                    &job,
-                    inputs,
-                    background,
-                    t0 + self.walk_budget_ms(budget_ms),
-                    halo_for_tile,
-                    &mut stats,
-                ) {
-                    Ok(Some(TileStep::Paused)) => stats.pending = 1,
-                    Ok(Some(TileStep::Complete)) => {
-                        let next_gap;
-                        (under, next_gap) = self.retained_cover(view, paint, base);
-                        // A completed tile can expose the next job. Its halo is checked on
-                        // the next slice, so a refusal there ends this input's continuation.
-                        stats.pending = u32::from(
-                            next_gap
-                                .is_some_and(|gap| self.tiles.retained_camera_job(view, gap, source_scale).is_some()),
-                        );
+            let inputs = Self::inputs(store, generation, background);
+            let deadline = t0 + self.walk_budget_ms(budget_ms);
+            // Refusals belong to the camera they were refused for: a moved camera
+            // starts over, and this camera never retries one.
+            let refused_at = (view.as_coeffs().map(f64::to_bits), size, generation);
+            if self.retained_refused_at != Some(refused_at) {
+                self.retained_refused.clear();
+                self.retained_refused_at = Some(refused_at);
+            }
+            // One refused tile must not end the hold for the gaps behind it: skip it
+            // and offer the next tile, in this call and in every later one at this
+            // camera. At most one tile slice starts per call, as before.
+            let mut refused_now = 0;
+            while let Some(job) =
+                self.tiles
+                    .retained_camera_job_among(view, &gaps, source_scale, &self.retained_refused)
+            {
+                match self.step_retained_tile(store, &job, inputs, background, deadline, &halo_for_tile, &mut stats) {
+                    Ok(Some(TileStep::Paused)) => {
+                        stats.pending = 1;
+                        break;
                     }
-                    Err(error) if error.code != ErrorCode::Limit => return Some(Err(error)),
-                    _ => {}
+                    Ok(Some(TileStep::Complete)) => {
+                        drew_tile = true;
+                        // A completed tile can expose the next job. Whether one is
+                        // still viable is checked now; its halo is probed when its
+                        // slice starts, on a later call.
+                        (under, gaps) = self.retained_cover(view, paint, base);
+                        stats.pending = u32::from(
+                            self.tiles
+                                .retained_camera_job_among(view, &gaps, source_scale, &self.retained_refused)
+                                .is_some(),
+                        );
+                        break;
+                    }
+                    // The reader halo is past the limit, the bake hit a limit, or no
+                    // slot could hold the drawn tile: remember the refusal for this
+                    // camera and offer the next tile instead of ending the hold.
+                    Ok(Some(TileStep::NoSlot)) | Ok(None) => {
+                        self.retained_refused.insert(job.key);
+                    }
+                    Err(error) if error.code == ErrorCode::Limit => {
+                        self.retained_refused.insert(job.key);
+                    }
+                    Err(error) => return Some(Err(error)),
                 }
-            } else {
+                refused_now += 1;
+                if refused_now >= 64 {
+                    // Plenty is still unprobed: the hold continues on the next call,
+                    // which resumes past every refusal remembered so far.
+                    stats.pending = 1;
+                    break;
+                }
+            }
+            if !drew_tile && stats.pending == 0 {
                 self.abort_pending_tile();
             }
-        } else if gap.is_none() {
+        } else if gaps.is_empty() {
             self.abort_pending_tile();
+        }
+        if !drew_tile && let Some(frame) = self.retained_camera_frame(view, size) {
+            // This call finished no tile, so the picture on screen cannot change:
+            // show the retained frame again instead of compositing an identical one
+            // (which also queued a full readback in readback presentation). A camera
+            // that really moved never matches the retained frame, so moving calls
+            // still composite and present for their own camera. The paused whole
+            // render holds scratch this hold will not resume from here: release it.
+            self.abort_pending_whole();
+            stats.standin = true;
+            stats.exact = false;
+            stats.plan = 1;
+            stats.in_progress = stats.pending > 0;
+            stats.held = self.tiles.len() as u32;
+            stats.evicted = self.tiles.stats.evicted;
+            return Some(self.repeat_retained_camera(frame, stats, t0, submits0));
         }
         self.ensure_compositor();
         Some(self.present_motion_standin(
@@ -8942,7 +8995,7 @@ impl Gpu {
         ))
     }
 
-    fn retained_cover(&mut self, view: Affine, paint: Rect, base: Rect) -> (Vec<Scaled>, Option<Rect>) {
+    fn retained_cover(&mut self, view: Affine, paint: Rect, base: Rect) -> (Vec<Scaled>, Vec<Rect>) {
         let backed_slots = self.pages.len() * self.per_page() as usize;
         self.tiles
             .retained_camera_cover(view, paint, base, backed_slots, self.overview_page.is_some())
@@ -8983,7 +9036,7 @@ impl Gpu {
         inputs: DrawInputs,
         background: [f32; 4],
         deadline: f64,
-        halo_for_tile: impl FnOnce(Affine, Rect) -> Option<i32>,
+        halo_for_tile: impl Fn(Affine, Rect) -> Option<i32>,
         stats: &mut DrawStats,
     ) -> Result<Option<TileStep>> {
         if self
