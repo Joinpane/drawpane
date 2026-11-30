@@ -1,7 +1,7 @@
 /**
  * The engine's tiles on the GPU (decision 0040, phase 2), driven through the browser glue alone:
  * frames the native tests can't reach, because the GPU's tile loop spends a time budget where
- * the CPU's counts jobs. Each case failed before its fix.
+ * the CPU's counts jobs. Covers renderer regressions and presentation under memory limits.
  *
  * The page is served from an origin this spec answers itself (no server behind it), so it runs
  * beside the editor's suites on any port. It needs the browser build of the engine
@@ -52,10 +52,14 @@ type Frame = {
   editorViewport?: boolean;
   /** Applied before the frame. */
   patch?: number[];
-  /** Idle tile slice (`renderGpuAhead`) run before the frame. */
+  /** Idle tile slices (`renderGpuAhead`) run before the frame. */
   aheadBudget?: number;
+  aheadSlices?: number;
   repeatUntilExact?: number;
+  repeat?: number;
+  comparePrevious?: boolean;
   freshReference?: boolean;
+  compareRegions?: [left: number, top: number, width: number, height: number][];
 };
 
 /** A square of `size` page units filled with `color`, as a fresh list or a patch on `base`. */
@@ -856,11 +860,12 @@ async function sample(
   frames: Frame[],
   tileBytes?: number,
   build: GpuBuild = "browser",
+  background = [0, 0, 0, 0],
 ) {
   await openEngine(page, build);
   const expectedBackend = build === "webgl" ? "webgl2" : "webgpu";
   return page.evaluate(
-    async ({ list, frames, tileBytes, expectedBackend }) => {
+    async ({ list, frames, tileBytes, expectedBackend, background }) => {
       const name = "/engine.js";
       const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
       await glue.default({ module_or_path: "/engine_bg.wasm" });
@@ -892,6 +897,7 @@ async function sample(
         }
       };
       let engine = await makeEngine();
+      const bg = new Float32Array(background);
       let previousPixels: Uint8Array | undefined;
       try {
         const sampled = [];
@@ -904,16 +910,22 @@ async function sample(
           if (frame.patch) requireOk(engine.apply(new Uint8Array(frame.patch)));
           let aheadDrawn = 0;
           if (frame.aheadBudget !== undefined && engine.renderGpuAhead) {
-            const ahead = engine.renderGpuAhead(new Float32Array(4), frame.aheadBudget);
-            aheadDrawn = ahead.tiles_drawn;
-            requireOk(ahead);
+            for (let i = 0; i < (frame.aheadSlices ?? 1); i++) {
+              const ahead = engine.renderGpuAhead(bg, frame.aheadBudget);
+              aheadDrawn += ahead.tiles_drawn;
+              requireOk(ahead);
+              if (frame.aheadSlices) await engine.gpuFinished?.();
+            }
           }
           const [width, height] = frame.size;
           let sawPause = false;
           let attempts = 0;
           let maxMs = 0;
+          let presentations = 0;
+          let glassOps = 0;
           let stats: {
             exact: boolean;
+            presented: boolean;
             drawn: number;
             pending: number;
             plan: number;
@@ -925,7 +937,7 @@ async function sample(
               width,
               height,
               ...frame.camera,
-              new Float32Array(4),
+              bg,
               frame.moving,
               frame.budget,
               frame.editorViewport,
@@ -934,39 +946,65 @@ async function sample(
             if (!outcome) throw new Error("no GPU renderer");
             stats = {
               exact: outcome.exact,
+              presented: outcome.presented,
               drawn: outcome.tiles_drawn,
               pending: outcome.pending,
               plan: outcome.plan,
               coarse: outcome.coarse,
             };
+            presentations += Number(outcome.presented);
+            glassOps += outcome.glass_ops;
             sawPause ||= outcome.in_progress;
             attempts++;
             requireOk(outcome);
-            if (frame.repeatUntilExact && engine.gpuFinished) {
+            if ((frame.repeatUntilExact || frame.repeat) && engine.gpuFinished) {
               const finished = await engine.gpuFinished();
               if (finished && typeof finished === "object" && "ok" in finished)
                 requireOk(finished as never);
             }
-          } while (!stats.exact && attempts < (frame.repeatUntilExact ?? 1));
+          } while (
+            (!stats.exact && attempts < (frame.repeatUntilExact ?? 1)) ||
+            attempts < (frame.repeat ?? 1)
+          );
           const pixels = await engine.gpuPixels?.();
           if (!(pixels instanceof Uint8Array))
             throw new Error(pixels?.message ?? "no GPU readback");
-          const reference = frame.freshReference ? previousPixels : undefined;
+          const reference =
+            frame.freshReference || frame.comparePrevious ? previousPixels : undefined;
           const differingBytes = reference
             ? pixels.reduce(
                 (count, byte, at) => count + Number(byte !== reference[at]),
                 Math.abs(pixels.length - reference.length),
               )
             : null;
+          const regionErrors =
+            reference &&
+            frame.compareRegions?.map(([left, top, w, h]) => {
+              let error = 0;
+              for (let y = top; y < top + h; y++) {
+                for (let x = left; x < left + w; x++) {
+                  const at = (y * width + x) * 4;
+                  error += Math.max(
+                    Math.abs((pixels[at] ?? 0) - (reference[at] ?? 0)),
+                    Math.abs((pixels[at + 1] ?? 0) - (reference[at + 1] ?? 0)),
+                    Math.abs((pixels[at + 2] ?? 0) - (reference[at + 2] ?? 0)),
+                  );
+                }
+              }
+              return error / (w * h);
+            });
           previousPixels = pixels;
           const at = (frame.pixel[1] * width + frame.pixel[0]) * 4;
           sampled.push({
             ...stats,
             aheadDrawn,
             sawPause,
+            presentations,
+            glassOps,
             attempts,
             maxMs: Math.round(maxMs * 10) / 10,
             differingBytes,
+            regionErrors,
             bytes: pixels.length,
             pixel: [...pixels.subarray(at, at + 4)],
           });
@@ -979,12 +1017,409 @@ async function sample(
         } catch {}
       }
     },
-    { list, frames, tileBytes, expectedBackend },
+    { list, frames, tileBytes, expectedBackend, background },
   );
+}
+
+/** A patterned backdrop with glass cards extending beyond the initial camera. */
+function stripedGlassPage(): number[] {
+  const list = new ListWriter(0xffffffff, 1);
+  list.reset();
+  let id = 1;
+  const rect = (x: number, y: number, w: number, h: number, ops: WireRecord["ops"]) => {
+    list.set(id++, ROOT, {
+      flags: 0,
+      transform: [1, 0, 0, 1, x, y],
+      opacity: 1,
+      width: w,
+      height: h,
+      coarseBelow: 0,
+      reach: 0,
+      unsupported: 0,
+      paths: [{ kind: "rect", w, h, radii: [0, 0, 0, 0], smoothing: 0 }],
+      ops,
+      coarse: [],
+    });
+  };
+  const fill = (color: [number, number, number, number]): WireRecord["ops"] => [
+    { op: "fill", path: 0, evenOdd: false, paint: { kind: "solid", color } },
+  ];
+  rect(0, 0, 4000, 2000, fill([0.9, 0.9, 0.95, 1]));
+  for (let i = 0; i < 100; i++) {
+    const color: [number, number, number, number] =
+      i % 3 === 0 ? [1, 0.2, 0.2, 1] : i % 3 === 1 ? [0.2, 0.6, 1, 1] : [0.1, 0.7, 0.2, 1];
+    rect(i * 40, 0, 20, 2000, fill(color));
+  }
+  for (let x = 100; x < 4000; x += 600) {
+    for (let y = 60; y < 2000; y += 400) {
+      rect(x, y, 140, 100, [
+        { op: "backgroundBlur", paths: [0], evenOdd: false, radius: 12 },
+        {
+          op: "glass",
+          paths: [0],
+          evenOdd: false,
+          kind: GLASS_KIND.box,
+          inradius: 24,
+          angle: -45,
+          intensity: 40,
+          refraction: 40,
+          depth: 8,
+          dispersion: 10,
+          frost: 2,
+          splay: 0,
+          boxRadii: [0, 0, 0, 0],
+          boxSmoothing: [0, 0, 0, 0],
+        },
+      ]);
+    }
+  }
+  return [...list.finish()];
 }
 
 for (const build of ["browser", "webgl"] as const) {
   test.describe(`GPU tiles (${build})`, () => {
+    test("a cold camera exposure presents while its glass pixels are prepared", async ({
+      page,
+    }) => {
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      const box = (id: number, x: number, w: number, ops: WireRecord["ops"]) => {
+        list.set(id, ROOT, {
+          flags: 0,
+          transform: [1, 0, 0, 1, x, 0],
+          opacity: 1,
+          width: w,
+          height: 160,
+          coarseBelow: 0,
+          reach: 0,
+          unsupported: 0,
+          paths: [{ kind: "rect", w, h: 160, radii: [0, 0, 0, 0], smoothing: 0 }],
+          ops,
+          coarse: [],
+        });
+      };
+      const cardX = 2200;
+      box(1, 0, cardX + 100, [
+        { op: "fill", path: 0, evenOdd: false, paint: { kind: "solid", color: [1, 0, 0, 1] } },
+      ]);
+      box(2, cardX, 100, [
+        { op: "backgroundBlur", paths: [0], evenOdd: false, radius: 12 },
+        {
+          op: "glass",
+          paths: [0],
+          evenOdd: false,
+          kind: 0,
+          inradius: 24,
+          angle: -45,
+          intensity: 40,
+          refraction: 40,
+          depth: 8,
+          dispersion: 10,
+          frost: 2,
+          splay: 0,
+          boxRadii: [0, 0, 0, 0],
+          boxSmoothing: [0, 0, 0, 0],
+        },
+      ]);
+      const target = {
+        camera: [1, 48 - cardX, 0, 1],
+        size: [256, 160],
+        pixel: [49, 70],
+        editorViewport: true,
+      } satisfies Partial<Frame>;
+      const [anchor, zoomed, returned, first, moving, refining, settled, reference] = await sample(
+        page,
+        [...list.finish()],
+        [
+          { ...target, camera: [1, 0, 0, 1], budget: 0, moving: false },
+          { ...target, camera: [1.5, 0, 0, 1], budget: 4, moving: true },
+          { ...target, camera: [1, 0, 0, 1], budget: 4, moving: true },
+          { ...target, budget: -1, moving: true, comparePrevious: true },
+          { ...target, budget: 8, moving: true, repeat: 12 },
+          {
+            ...target,
+            budget: -1,
+            moving: false,
+            comparePrevious: true,
+          },
+          {
+            ...target,
+            budget: 8,
+            moving: false,
+            repeatUntilExact: 30,
+          },
+          {
+            ...target,
+            budget: 0,
+            moving: false,
+            freshReference: true,
+          },
+        ],
+        undefined,
+        build,
+      );
+      if (
+        !anchor ||
+        !zoomed ||
+        !returned ||
+        !first ||
+        !moving ||
+        !refining ||
+        !settled ||
+        !reference
+      )
+        throw new Error("Expected frames for the entire camera change");
+      expect(anchor.exact).toBe(true);
+      expect(zoomed).toMatchObject({ exact: false, pending: 0, drawn: 0 });
+      expect(returned).toMatchObject({ exact: true, plan: 3, pending: 0, drawn: 0 });
+      expect(returned.pixel).toEqual(anchor.pixel);
+      expect(first).toMatchObject({ exact: false, presented: true, pending: 0 });
+      expect(first.differingBytes).toBeGreaterThan(0);
+      expect(moving.presentations).toBe(12);
+      expect(moving.glassOps).toBeGreaterThan(0);
+      expect(moving.presented).toBe(true);
+      expect(moving.exact).toBe(false);
+      expect(moving.pending).toBe(0);
+      expect(moving.pixel[3]).toBe(255);
+      expect(refining.exact).toBe(false);
+      expect(refining.pending).toBeGreaterThan(0);
+      expect(refining.differingBytes).toBe(0);
+      expect(settled.exact).toBe(true);
+      expect(reference.exact).toBe(true);
+      expect(reference.differingBytes).toBe(0);
+    });
+
+    test("a still camera jump does not repeat a retained pan frame", async ({ page }) => {
+      const rest: Frame = {
+        camera: [1, 0, 0, 1],
+        size: [512, 320],
+        pixel: [100, 100],
+        moving: false,
+        budget: 0,
+        editorViewport: true,
+      };
+      const jump: Frame = { ...rest, camera: [1, -2400, -600, 1] };
+      const [anchor, pan, first, settled, reference] = await sample(
+        page,
+        stripedGlassPage(),
+        [
+          rest,
+          { ...rest, camera: [1, -120, 0, 1], moving: true, budget: -1 },
+          { ...jump, budget: -1, comparePrevious: true },
+          jump,
+          { ...jump, freshReference: true },
+        ],
+        undefined,
+        build,
+        [1, 1, 1, 1],
+      );
+      expect(anchor?.exact).toBe(true);
+      expect(pan).toMatchObject({ exact: false, presented: true, plan: 1 });
+      expect(first).toMatchObject({ exact: false, presented: true });
+      expect(first?.differingBytes).toBeGreaterThan(0);
+      expect(settled?.exact).toBe(true);
+      expect(reference).toMatchObject({ exact: true, differingBytes: 0 });
+    });
+
+    test("zooming out keeps exposed glass after visiting a finer tile level", async ({ page }) => {
+      test.setTimeout(120_000);
+      const cameraAt = (scale: number): Frame["camera"] => [
+        scale,
+        512 - 900 * scale,
+        320 - 500 * scale,
+        1,
+      ];
+      const rest: Frame = {
+        camera: cameraAt(1),
+        size: [1024, 640],
+        pixel: [100, 100],
+        moving: false,
+        budget: 8,
+        editorViewport: true,
+      };
+      const settle = { ...rest, repeatUntilExact: 60 };
+      const motion: Frame[] = Array.from({ length: 9 }, (_, i) => ({
+        ...rest,
+        camera: cameraAt(1 - (i + 1) * 0.05),
+        moving: true,
+        // Keep the test on the warmed cache, independent of cold-tile timing.
+        budget: -1,
+      }));
+      const zoomed = { ...rest, camera: cameraAt(0.55) };
+      const cardRegions: NonNullable<Frame["compareRegions"]> = [];
+      for (const x of [100, 700, 1300]) {
+        for (const y of [60, 460, 860]) {
+          cardRegions.push([
+            Math.round(x * 0.55 + zoomed.camera[1]) + 8,
+            Math.round(y * 0.55 + zoomed.camera[2]) + 8,
+            61,
+            39,
+          ]);
+        }
+      }
+      const results = await sample(
+        page,
+        stripedGlassPage(),
+        [
+          { ...settle, camera: cameraAt(2) },
+          settle,
+          { ...settle, aheadBudget: 16, aheadSlices: 40 },
+          ...motion,
+          { ...zoomed, budget: 0, freshReference: true, compareRegions: cardRegions },
+        ],
+        undefined,
+        build,
+        [1, 1, 1, 1],
+      );
+      const reference = results.at(-1);
+      expect(results[0]?.exact).toBe(true);
+      expect(results[1]?.exact).toBe(true);
+      expect(results[2]?.aheadDrawn).toBeGreaterThan(0);
+      expect(results.at(-2)).toMatchObject({ exact: false, presented: true, plan: 1 });
+      expect(reference?.exact).toBe(true);
+      expect(reference?.regionErrors).toHaveLength(9);
+      for (const error of reference?.regionErrors ?? []) {
+        expect(error, `card RGB errors: ${reference?.regionErrors?.join(", ")}`).toBeLessThan(12);
+      }
+    });
+
+    test("zooming out keeps dense cached glass coverage on a Retina-sized viewport", async ({
+      page,
+    }) => {
+      test.setTimeout(180_000);
+      const cameraAt = (zoom: number, x = 2000, y = 1000): Frame["camera"] => [
+        zoom,
+        512 - x * zoom,
+        320 - y * zoom,
+        2,
+      ];
+      const rest: Frame = {
+        camera: cameraAt(0.5),
+        size: [2048, 1280],
+        pixel: [100, 100],
+        moving: false,
+        budget: 8,
+        editorViewport: true,
+      };
+      const settle = { ...rest, repeatUntilExact: 100 };
+      // Warm the finer level over the page before settling on the middle at half its scale.
+      const warm: Frame[] = [];
+      const ring = { aheadBudget: 16, aheadSlices: 40 };
+      for (const y of [576, 1600]) {
+        for (const x of [768, 1792, 2816, 3584]) {
+          warm.push({
+            ...settle,
+            ...(warm.length > 0 ? ring : {}),
+            camera: cameraAt(1, x, y),
+          });
+        }
+      }
+      const motion: Frame[] = Array.from({ length: 10 }, (_, i) => ({
+        ...rest,
+        camera: cameraAt((1 - (i + 1) * 0.05) / 2),
+        moving: true,
+        budget: -1,
+      }));
+      const results = await sample(
+        page,
+        stripedGlassPage(),
+        [
+          ...warm,
+          { ...settle, ...ring },
+          ...motion,
+          {
+            ...rest,
+            camera: cameraAt(0.25),
+            budget: 0,
+            freshReference: true,
+            compareRegions: [[0, 0, ...rest.size]],
+          },
+        ],
+        undefined,
+        build,
+        [1, 1, 1, 1],
+      );
+      for (const frame of results.slice(0, warm.length + 1)) expect(frame.exact).toBe(true);
+      for (const frame of results.slice(warm.length + 1, -1)) {
+        expect(frame).toMatchObject({ exact: false, presented: true, plan: 1 });
+      }
+      const reference = results.at(-1);
+      expect(reference?.exact).toBe(true);
+      expect(
+        reference?.regionErrors?.[0],
+        "mean RGB error from the exact zoomed-out frame",
+      ).toBeLessThan(3);
+    });
+
+    test("presentation guard: camera motion under cache pressure", async ({
+      page,
+      browserName,
+    }) => {
+      test.skip(browserName !== "chromium", "Requires both Chromium GPU builds.");
+      test.setTimeout(120_000);
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      const width = 3000;
+      const add = (id: number, x: number, w: number, ops: WireRecord["ops"]) => {
+        list.set(id, ROOT, {
+          flags: 0,
+          transform: [1, 0, 0, 1, x, 0],
+          opacity: 1,
+          width: w,
+          height: 512,
+          coarseBelow: 0,
+          reach: 0,
+          unsupported: 0,
+          paths: [{ kind: "rect", w, h: 512, radii: [0, 0, 0, 0], smoothing: 0 }],
+          ops,
+          coarse: [],
+        });
+      };
+      for (let x = 0; x < width; x += 5) {
+        add(1 + x / 5, x, 4, [
+          {
+            op: "fill",
+            path: 0,
+            evenOdd: false,
+            paint: { kind: "solid", color: [0.8, 0.1, 0.1, 1] },
+          },
+        ]);
+      }
+      add(1000, 1100, 1000, [{ op: "backgroundBlur", paths: [0], evenOdd: false, radius: 12 }]);
+      const rest: Frame = {
+        size: [512, 320],
+        pixel: [100, 100],
+        camera: [1, 0, 0, 1],
+        budget: 0,
+        moving: false,
+        editorViewport: true,
+      };
+      const cameras: Frame["camera"][] = [
+        [0.9, 0, 0, 1],
+        [0.5, 0, 0, 1],
+        [1, -600, 0, 1],
+        [1, -1200, 0, 1],
+        [1, -1800, 0, 1],
+      ];
+      const [high, anchor, ...motion] = await sample(
+        page,
+        [...list.finish()],
+        [
+          { ...rest, camera: [16, 0, 0, 1] },
+          rest,
+          ...cameras.map((camera) => ({ ...rest, camera, budget: 4, moving: true })),
+        ],
+        4 << 20,
+        build,
+      );
+      expect(high?.exact).toBe(true);
+      expect(anchor?.exact).toBe(true);
+      expect(motion).toHaveLength(cameras.length);
+      for (const frame of motion) {
+        expect(frame).toMatchObject({ exact: false, presented: true, presentations: 1 });
+      }
+    });
+
     test("a rejected hardware-budget resize preserves the directly presented front buffer", async ({
       page,
       browserName,
@@ -1144,7 +1579,7 @@ for (const build of ["browser", "webgl"] as const) {
     test("camera motion after moving a reader returns to the tiled path", async ({ page }) => {
       const list = new ListWriter(0xffffffff, 1);
       list.reset();
-      list.set(1, ROOT, {
+      const reader: WireRecord = {
         flags: 0,
         transform: [1, 0, 0, 1, 24, 24],
         opacity: 1,
@@ -1154,11 +1589,24 @@ for (const build of ["browser", "webgl"] as const) {
         reach: 0,
         unsupported: 0,
         paths: [{ kind: "rect", w: 64, h: 64, radii: [0, 0, 0, 0], smoothing: 0 }],
-        ops: [{ op: "backgroundBlur", paths: [0], evenOdd: false, radius: 12 }],
+        ops: [
+          { op: "backgroundBlur", paths: [0], evenOdd: false, radius: 12 },
+          {
+            op: "fill",
+            path: 0,
+            evenOdd: false,
+            paint: { kind: "solid", color: [0.2, 0.6, 0.8, 0.6] },
+          },
+        ],
         coarse: [],
-      });
+      };
+      list.set(1, ROOT, reader);
       const patch = new ListWriter(1, 2);
-      patch.transform(1, [1, 0, 0, 1, 28, 24]);
+      const moved = [1, 0, 0, 1, 28, 24] as const;
+      patch.transform(1, moved);
+      const reset = new ListWriter(1, 2);
+      reset.reset();
+      reset.set(1, ROOT, { ...reader, transform: moved });
       const motion = {
         size: [160, 128],
         pixel: [32, 32],
@@ -1166,7 +1614,8 @@ for (const build of ["browser", "webgl"] as const) {
         budget: 4,
         editorViewport: true,
       } satisfies Omit<Frame, "camera">;
-      const [, dragged, panned, zoomed] = await sample(
+      const rest: Frame = { ...motion, camera: [1.2, 4, 0, 1], moving: false, budget: 0 };
+      const [, dragged, panned, zoomed, settled, reference] = await sample(
         page,
         [...list.finish()],
         [
@@ -1174,13 +1623,17 @@ for (const build of ["browser", "webgl"] as const) {
           { ...motion, camera: [1, 0, 0, 1], patch: [...patch.finish()] },
           { ...motion, camera: [1, 4, 0, 1] },
           { ...motion, camera: [1.2, 4, 0, 1] },
+          rest,
+          { ...rest, freshReference: true, patch: [...reset.finish()] },
         ],
         undefined,
         build,
       );
       expect(dragged).toMatchObject({ plan: 2, drawn: 0, coarse: 1 });
-      expect(panned?.plan).not.toBe(2);
-      expect(zoomed?.plan).not.toBe(2);
+      expect([0, 1]).toContain(panned?.plan);
+      expect([0, 1]).toContain(zoomed?.plan);
+      expect(settled?.exact).toBe(true);
+      expect(reference).toMatchObject({ exact: true, differingBytes: 0 });
     });
 
     test("a drag erases its selection where only the last frame showed it", async ({ page }) => {

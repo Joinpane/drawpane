@@ -142,7 +142,10 @@ test("an edit after the last moving frame is sent while a face is still loading"
   }
 });
 
-test("a settled moving reader waits for input and refines on pointer-up", async ({ browser }) => {
+test("reader motion waits for input and refines when drag, wheel or touch ends", async ({
+  browser,
+  browserName,
+}) => {
   test.skip(!!process.env.E2E_BASE_URL, "Needs its own local instance.");
   test.setTimeout(120_000);
   const port = Number(process.env.ENGINE_MOTION_IDLE_PORT ?? 8969);
@@ -151,6 +154,7 @@ test("a settled moving reader waits for input and refines on pointer-up", async 
     drawpane: Editor;
     drawpaneEngineView: EngineView;
     drawpaneFrames: FrameStats;
+    engineDrawCalls: number;
   };
   try {
     const { page } = instance;
@@ -184,6 +188,16 @@ test("a settled moving reader waits for input and refines on pointer-up", async 
       const w = window as unknown as Debug;
       return w.drawpaneEngineView?.last.n > 0 && w.drawpaneFrames.exact;
     });
+    await page.evaluate(() => {
+      const w = window as unknown as Debug;
+      w.engineDrawCalls = 0;
+      const view = w.drawpaneEngineView;
+      const draw = view.draw.bind(view);
+      view.draw = (...args) => {
+        w.engineDrawCalls++;
+        return draw(...args);
+      };
+    });
     await page.mouse.move(point.x, point.y);
     await page.mouse.down();
     await page.mouse.move(point.x + 30, point.y);
@@ -195,13 +209,67 @@ test("a settled moving reader waits for input and refines on pointer-up", async 
         if (performance.now() >= until) throw new Error("reader did not start moving");
         await tick();
       }
-      const before = w.drawpaneEngineView.last.n;
+      const before = w.engineDrawCalls;
       for (let i = 0; i < 8; i++) await tick();
-      return w.drawpaneEngineView.last.n - before;
+      return w.engineDrawCalls - before;
     });
     expect(frames).toBe(0);
+
+    const frameNumber = () =>
+      page.evaluate(() => (window as unknown as Debug).drawpaneEngineView.last.n);
+    const waitForNewExact = (before: number) =>
+      page.waitForFunction((before) => {
+        const w = window as unknown as Debug;
+        return (
+          w.drawpaneEngineView.last.n > before &&
+          w.drawpaneEngineView.last.exact &&
+          w.drawpaneFrames.exact
+        );
+      }, before);
+    const waitForIdle = () =>
+      page.evaluate(async () => {
+        const w = window as unknown as Debug;
+        const before = w.engineDrawCalls;
+        for (let i = 0; i < 8; i++)
+          await new Promise<void>((done) => requestAnimationFrame(() => done()));
+        return w.engineDrawCalls - before;
+      });
+
+    const beforeDragWheel = await frameNumber();
+    await page.mouse.wheel(0, 100);
+    await page.waitForFunction((before) => {
+      const w = window as unknown as Debug;
+      const { n, tiles } = w.drawpaneEngineView.last;
+      return Boolean(w.drawpane.s.gesture) && n > before && tiles.pending === 0;
+    }, beforeDragWheel);
+    expect(await waitForIdle()).toBe(0);
     await page.mouse.up();
-    await page.waitForFunction(() => (window as unknown as Debug).drawpaneFrames.exact);
+    await waitForNewExact(beforeDragWheel);
+
+    const beforeWheel = await frameNumber();
+    await page.mouse.move(point.x + 40, point.y + 120);
+    await page.mouse.wheel(0, 100);
+    await waitForNewExact(beforeWheel);
+    expect(await waitForIdle()).toBe(0);
+
+    if (browserName === "chromium") {
+      const cdp = await page.context().newCDPSession(page);
+      const fingers = (spread: number) => [
+        { id: 1, x: point.x - spread, y: point.y },
+        { id: 2, x: point.x + spread, y: point.y },
+      ];
+      const beforeTouch = await frameNumber();
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: fingers(36) });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: fingers(60) });
+      await page.waitForFunction((before) => {
+        const view = (window as unknown as Debug).drawpaneEngineView;
+        return view.last.n > before && !view.last.exact;
+      }, beforeTouch);
+      expect(await waitForIdle()).toBe(0);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await waitForNewExact(beforeTouch);
+      expect(await waitForIdle()).toBe(0);
+    }
   } finally {
     await instance.stop();
   }

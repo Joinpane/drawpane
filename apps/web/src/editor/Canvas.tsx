@@ -739,7 +739,7 @@ export function Canvas({ interaction }: { interaction: Interaction }) {
                 contentDirty = true;
                 schedule();
               },
-              Math.max(0, notchUntil - performance.now()),
+              Math.max(0, Math.ceil(notchUntil - performance.now()) + 1),
             );
           }
         }

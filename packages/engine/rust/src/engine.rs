@@ -380,14 +380,23 @@ impl Engine {
 
     /// A standalone camera change ends an inferred drag. A fresh transform can arrive with a
     /// camera change during auto-scroll, so keep the drag until that transform has been drawn.
-    fn drag_frame_at(&mut self, view: Affine) -> Option<DragFrame> {
-        let drag = self.dragging.as_mut()?;
-        if drag.view.is_some_and(|last| last != view) {
-            self.dragging = None;
-            return None;
+    fn drag_frame_at(&self, view: Affine) -> Option<DragFrame> {
+        let drag = self.dragging.as_ref()?;
+        if drag.view.is_none_or(|last| last == view) {
+            return self.drag_frame();
         }
-        drag.view = Some(view);
-        self.drag_frame()
+        None
+    }
+
+    /// Commits the view only once it has been drawn, so a raster-limit retry keeps the drag.
+    fn drag_frame_presented(&mut self, view: Affine) {
+        if let Some(drag) = self.dragging.as_mut() {
+            if drag.view.is_some_and(|last| last != view) {
+                self.dragging = None;
+            } else {
+                drag.view = Some(view);
+            }
+        }
     }
 
     /// The drag as this frame needs it: where its selection is now (including any ancestor
@@ -1808,6 +1817,33 @@ impl Engine {
         }
         let frame_rect = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
         let drag = self.drag_frame_at(view);
+        if editor_viewport
+            && options.budget_ms != 0.0
+            && drag.is_none()
+            && !self.store.readers().is_empty()
+            && let Some(result) = self.gpu.as_mut().and_then(|gpu| {
+                let store = &self.store;
+                gpu.present_retained_camera(
+                    store,
+                    view,
+                    (width, height),
+                    self.generation,
+                    background,
+                    options,
+                    |tile_view, crop| {
+                        let reach = Self::plan_reader_halo(store, tile_view, Some(crop), false, replay_limit, None).0;
+                        let halo = reach.ceil() as i32;
+                        let halo = halo.saturating_add(halo & 1);
+                        (reach.is_finite() && i64::from(halo) <= i64::from(store.limits.halo)).then_some(halo)
+                    },
+                )
+            })
+        {
+            if result.as_ref().is_ok_and(|stats| stats.presented) {
+                self.drag_frame_presented(view);
+            }
+            return result;
+        }
         let simple_reader_drag =
             options.moving && drag.as_ref().is_some_and(|d| d.split.is_none()) && self.store.nodes.len() <= 512;
         let composite_only = options.budget_ms < 0.0;
@@ -2056,7 +2092,9 @@ impl Engine {
         if unverified_halo && !showed_halo {
             stats.exact = false;
             stats.standin = true;
-            stats.pending = stats.pending.max(1);
+            if !options.moving {
+                stats.pending = stats.pending.max(1);
+            }
         }
         // No frame is exact while text is still to come: it may paint past its box.
         if stats.exact && self.store.provisional_shown().is_some() {
@@ -2066,6 +2104,9 @@ impl Engine {
         // Nor while a level it would draw an image with is still being uploaded in strips.
         if stats.exact && self.uploading_in_view(view, (width, height)) {
             stats.exact = false;
+        }
+        if stats.presented {
+            self.drag_frame_presented(view);
         }
         Ok(stats)
     }
@@ -2337,7 +2378,18 @@ impl Engine {
         replay_limit: u32,
         wide_limits: Option<crate::halo::WideBlurLimits>,
     ) -> (f64, f64, Option<crate::halo::ViewportHaloPlan>, WideBlurCandidate) {
-        if self.store.readers().is_empty() {
+        Self::plan_reader_halo(&self.store, view, crop, plan_viewport, replay_limit, wide_limits)
+    }
+
+    fn plan_reader_halo(
+        store: &Store,
+        view: Affine,
+        crop: Option<Rect>,
+        plan_viewport: bool,
+        replay_limit: u32,
+        wide_limits: Option<crate::halo::WideBlurLimits>,
+    ) -> (f64, f64, Option<crate::halo::ViewportHaloPlan>, WideBlurCandidate) {
+        if store.readers().is_empty() {
             return (0.0, 0.0, None, WideBlurCandidate::None);
         }
         enum ReaderKind {
@@ -2366,7 +2418,7 @@ impl Engine {
             unfilled_clip: Option<[f32; 4]>,
         }
         let view_scale = view.determinant().abs().sqrt();
-        let max_side = f64::from(self.store.limits.texture_side);
+        let max_side = f64::from(store.limits.texture_side);
         fn paint_alpha_visible(paint: &crate::record::Paint, alpha: f32) -> bool {
             match paint {
                 crate::record::Paint::Solid(c) => c[3] * alpha >= 0.03,
@@ -2519,7 +2571,7 @@ impl Engine {
         // For each reader node, the coarse post scope it sits in.
         let mut node_scope: Vec<Option<usize>> = Vec::new();
         let overlaps = |a: Rect, b: Rect| a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
-        let cache = self.store.reader_cache();
+        let cache = store.reader_cache();
         let mut nodes = Vec::with_capacity(cache.visible_readers.len());
         for (idx, cr) in cache.visible_readers.iter().enumerate() {
             let device = view * cr.world;
@@ -2533,7 +2585,7 @@ impl Engine {
             let mut spatial_post_overflow = false;
             let mut wide_scope: Option<(u32, f32, f64)> = None;
             for &pid in &cr.spatial_post_records {
-                if let Some(pnode) = self.store.nodes.get(&pid) {
+                if let Some(pnode) = store.nodes.get(&pid) {
                     let (pr, ov, lb) = post_effect_reach(&pnode.record, view_scale, max_side, plan_viewport);
                     post_reach_px += pr;
                     spatial_post_overflow |= ov;
@@ -2636,7 +2688,7 @@ impl Engine {
                 }
                 crate::store::CachedReaderKind::ProgressiveBlur => {
                     let Some(crate::record::Op::ProgressiveBlur(p_op)) =
-                        self.store.nodes.get(&cr.key.0).and_then(|n| n.record.ops.get(cr.key.1))
+                        store.nodes.get(&cr.key.0).and_then(|n| n.record.ops.get(cr.key.1))
                     else {
                         continue;
                     };
@@ -2677,10 +2729,9 @@ impl Engine {
                         candidates[at].last_reader = reader;
                         return at;
                     }
-                    let content_bbox = match self.store.bounds_and_pad(pid) {
+                    let content_bbox = match store.bounds_and_pad(pid) {
                         (Some(b), page_pad) => {
-                            let inner_pad = self
-                                .store
+                            let inner_pad = store
                                 .nodes
                                 .get(&pid)
                                 .map_or(0.0, |n| (page_pad - n.record.post_pad()).max(0.0));
@@ -2689,7 +2740,7 @@ impl Engine {
                             } else {
                                 0.0
                             };
-                            (view * self.store.world(pid))
+                            (view * store.world(pid))
                                 .transform_rect_bbox(b)
                                 .inflate(inner_pad_dev, inner_pad_dev)
                         }
@@ -3350,10 +3401,10 @@ impl Engine {
                 far_min: f32::INFINITY,
                 mid_min: f32::INFINITY,
             };
-            if let Some(root) = self.store.nodes.get(&crate::store::ROOT) {
+            if let Some(root) = store.nodes.get(&crate::store::ROOT) {
                 for &kid in &root.children {
                     scan_features(
-                        &self.store,
+                        store,
                         view,
                         &cache.reader_ancestors,
                         kid,
@@ -3393,7 +3444,7 @@ impl Engine {
         // `sigma >= WIDE_BLUR_MIN_SIGMA` brings remaining tile reach within `Limits::halo` and
         // the d = 2 capture fits `wide_limits`, so the view renders as ordinary 512 px tiles.
         let wide_plan = if let Some(wlim) = wide_limits
-            && total > f64::from(self.store.limits.halo)
+            && total > f64::from(store.limits.halo)
             && coarse_post_scopes.is_empty()
             && !nodes
                 .iter()
@@ -3481,11 +3532,11 @@ impl Engine {
                             .iter()
                             .any(|prev| matches!(prev.kind, ReaderKind::Glass) && overlaps(n.read, prev.paint))
                 });
-                if !any_wide || !res_total.is_finite() || res_total > f64::from(self.store.limits.halo) {
+                if !any_wide || !res_total.is_finite() || res_total > f64::from(store.limits.halo) {
                     return WideBlurCandidate::None;
                 }
                 let raw_halo = res_total.ceil() as i32;
-                let max_halo = i32::try_from(self.store.limits.halo).unwrap_or(i32::MAX);
+                let max_halo = i32::try_from(store.limits.halo).unwrap_or(i32::MAX);
                 let residual_halo = if raw_halo > 0 {
                     (raw_halo + (raw_halo & 1)).min(max_halo)
                 } else {
@@ -3881,6 +3932,7 @@ impl Engine {
             .and_then(|halo| self.cpu_tiled_frame(&mut tiles, width, height, view, halo, background, options));
         self.cpu_tiles = Some(tiles);
         let mut stats = result?;
+        self.drag_frame_presented(view);
         // No frame is exact while text is still to come: it may paint past its box.
         if self.store.provisional_shown().is_some() {
             stats.exact = false;

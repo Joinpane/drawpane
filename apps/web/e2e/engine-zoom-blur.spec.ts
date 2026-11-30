@@ -3385,9 +3385,7 @@ for (const build of ["browser", "webgl"] as const) {
       }
     });
 
-    test("budgeted moving frames that hit a limit present a warped stand-in (F4)", async ({
-      page,
-    }) => {
+    test("presentation guard: camera exposure hits the verb limit", async ({ page }) => {
       test.setTimeout(120_000);
       await openEngine(page, build);
       // A sparse blue square at the page origin and, 2,000 units to the right, 150 small squares
@@ -3458,15 +3456,22 @@ for (const build of ["browser", "webgl"] as const) {
             plan: verb.plan,
             standin: verb.standin,
             exact: verb.exact,
+            presented: verb.presented,
           };
           verb.free();
-          // What a read-back shows: the stand-in for the new camera (the square moved out of
-          // view, so background), not the previous frame.
+          // The new camera must be visible even when the gap cannot bake a full-effect tile.
           const after = await pixel(100, 100);
           const far = gpu.renderGpu(512, 320, 1, -1e13, 0, 1, bg, true, 16.7, true);
-          const farOut = { ok: far.ok, plan: far.plan, standin: far.standin, exact: far.exact };
+          const farOut = {
+            ok: far.ok,
+            plan: far.plan,
+            standin: far.standin,
+            exact: far.exact,
+            presented: far.presented,
+          };
           far.free();
-          return { before, verbOut, after, farOut };
+          const blank = await pixel(100, 100);
+          return { before, verbOut, after, farOut, blank };
         } finally {
           gpu.free();
         }
@@ -3480,7 +3485,10 @@ for (const build of ["browser", "webgl"] as const) {
         expect(r.standin).toBe(true);
         expect(r.exact).toBe(false);
       }
-      expect(Math.min(...res.after), `stand-in read back: ${res.after}`).toBeGreaterThan(240);
+      expect(res.verbOut.presented).toBe(true);
+      expect(res.after).not.toEqual(res.before);
+      expect(res.farOut.presented).toBe(true);
+      expect(Math.min(...res.blank)).toBeGreaterThan(240);
     });
 
     test(`view blurs past MAX_BLUR_SIGMA (sigma 2,700) stay within <=4/255 max, <=2/255 p99 (${build})`, async ({

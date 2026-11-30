@@ -1878,6 +1878,176 @@ impl TileCache {
         (pending as u32, queued as u32)
     }
 
+    /// Composites current stand-ins below the retained frame. Full-effect tiles sit above
+    /// ordinary stand-ins, with higher source resolution first when selecting either.
+    /// A gap in full-effect coverage may take one budgeted tile job.
+    pub fn retained_camera_cover(
+        &mut self,
+        view: Affine,
+        paint: Rect,
+        base: Rect,
+        backed_slots: usize,
+        overview_backed: bool,
+    ) -> (Vec<Scaled>, Option<Rect>) {
+        let mut missing = rect_minus(paint, &[base]);
+        if missing.is_empty() {
+            return (Vec::new(), None);
+        }
+        let to_page = view.inverse();
+        let scale = view.as_coeffs()[0];
+        let overview = overview_backed.then(|| self.coarse_overview(scale)).flatten();
+        let mut levels = Vec::with_capacity(LEVELS);
+        for entry in self.levels.iter().copied() {
+            if entry.overview {
+                continue;
+            }
+            if stands_in(scale, entry.level.scale) {
+                let at = levels.partition_point(|other: &LevelEntry| other.level.scale >= entry.level.scale);
+                levels.insert(at, entry);
+            }
+        }
+        // The ordinary page overview can already stand in beyond the regular scale range.
+        if let Some(entry) = overview.and_then(|o| self.levels.iter().find(|e| e.id == o.id)) {
+            levels.push(*entry);
+        }
+        let t = f64::from(self.tile);
+        let mut exact = Vec::new();
+        let mut coarse = Vec::new();
+        const GRID_LOOKUPS: i64 = 64;
+        let mut candidates = Vec::new();
+        for l in levels {
+            let grid = l.level.grid();
+            let to_grid = grid * to_page;
+            let uncovered = missing.iter().copied().reduce(|a, b| a.union(b)).expect("coverage gap");
+            let Some((i0, j0, i1, j1)) = self.span(to_grid.transform_rect_bbox(uncovered)) else {
+                continue;
+            };
+            let (i0, j0, i1, j1) = if let Some(o) = overview.filter(|o| o.id == l.id) {
+                (i0.max(o.span.0), j0.max(o.span.1), i1.min(o.span.2), j1.min(o.span.3))
+            } else {
+                (i0, j0, i1, j1)
+            };
+            if i1 < i0 || j1 < j0 {
+                continue;
+            }
+            let count = (i64::from(i1) - i64::from(i0) + 1) * (i64::from(j1) - i64::from(j0) + 1);
+            let to_frame = view * grid.inverse();
+            let candidate = |key: TileKey, e: &TileEntry| {
+                if e.stale || !l.overview && e.slot as usize >= backed_slots {
+                    return None;
+                }
+                let (x, y) = (f64::from(key.i) * t, f64::from(key.j) * t);
+                let dst = to_frame.transform_rect_bbox(Rect::new(x, y, x + t, y + t));
+                missing.iter().any(|r| overlaps(*r, dst)).then_some((
+                    key,
+                    Scaled { slot: e.slot, dst },
+                    e.current() && e.exact && !e.reduced,
+                ))
+            };
+            // Small spans can look up every cell. For wider spans the resident cache bounds
+            // the scan, so all eligible tiles can contribute even on a large canvas.
+            if count <= GRID_LOOKUPS {
+                for j in j0..=j1 {
+                    for i in i0..=i1 {
+                        let key = TileKey { level: l.id, i, j };
+                        if let Some(tile) = self.tiles.get(&key).and_then(|e| candidate(key, e)) {
+                            candidates.push(tile);
+                        }
+                    }
+                }
+            } else {
+                for (&key, entry) in &self.tiles {
+                    if key.level == l.id
+                        && (i0..=i1).contains(&key.i)
+                        && (j0..=j1).contains(&key.j)
+                        && let Some(tile) = candidate(key, entry)
+                    {
+                        // Match grid order so the first gap and its cold job are stable.
+                        let at = candidates.partition_point(|(k, _, _)| (k.j, k.i) < (key.j, key.i));
+                        candidates.insert(at, tile);
+                    }
+                }
+            }
+            for (key, quad, full_effects) in candidates.drain(..) {
+                if full_effects {
+                    self.pin_retained_tile(&key);
+                    exact.push(quad);
+                    missing = missing.into_iter().flat_map(|r| rect_minus(r, &[quad.dst])).collect();
+                    if missing.is_empty() {
+                        exact.reverse();
+                        return (exact, None);
+                    }
+                } else {
+                    coarse.push((key, quad));
+                }
+            }
+        }
+        let mut under = Vec::with_capacity(coarse.len() + exact.len());
+        let gap = missing.first().copied();
+        for (key, quad) in coarse {
+            if missing.iter().any(|r| overlaps(*r, quad.dst)) {
+                self.pin_retained_tile(&key);
+                under.push(quad);
+                missing = missing.into_iter().flat_map(|r| rect_minus(r, &[quad.dst])).collect();
+                if missing.is_empty() {
+                    break;
+                }
+            }
+        }
+        under.reverse();
+        under.extend(exact.into_iter().rev());
+        (under, gap)
+    }
+
+    fn pin_retained_tile(&mut self, key: &TileKey) {
+        self.touch(key);
+        if let Some(level) = self.levels.iter_mut().find(|e| e.id == key.level) {
+            level.used = self.frame;
+        }
+    }
+
+    /// A lower-resolution tile for newly exposed content. The normal slot eviction policy
+    /// can reclaim a tile outside the presented coverage.
+    pub fn retained_camera_job(&mut self, view: Affine, gap: Rect, source_scale: f64) -> Option<Job> {
+        let scale = view.as_coeffs()[0];
+        let level = Level::ladder((source_scale / 2.0).clamp(scale / 2.0, scale * 2.0));
+        let p = (level.grid() * view.inverse()) * gap.center();
+        let (i, j) = (
+            (p.x / f64::from(self.tile)).floor(),
+            (p.y / f64::from(self.tile)).floor(),
+        );
+        let limit = f64::from(i32::MAX / 2);
+        if !(i.abs() < limit && j.abs() < limit) {
+            return None;
+        }
+        if self.levels.len() >= LEVELS
+            && !self
+                .levels
+                .iter()
+                .any(|e| !e.overview && (e.level == level || e.used < self.frame))
+        {
+            return None;
+        }
+        let id = self.level_id(level, true);
+        let (i, j) = (i as i32, j as i32);
+        let key = TileKey { level: id, i, j };
+        if self
+            .tiles
+            .get(&key)
+            .is_some_and(|e| e.current() && e.exact && !e.reduced)
+        {
+            return None;
+        }
+        Some(Job {
+            key,
+            view: level.tile_view(i, j, self.tile),
+            detail: false,
+            must: true,
+            direct: false,
+            rough: false,
+        })
+    }
+
     /// What the frame planned shows, after its jobs were drawn (or some of them). Its `direct`
     /// jobs are drawn straight into the frame after it, over what it lays: they count as there
     /// (and exact; the caller adds whether they were).
@@ -2174,6 +2344,106 @@ mod tests {
         assert!(Level::of(Affine::new([1.0, 0.1, 0.0, 1.0, 0.0, 0.0])).is_none());
         assert!(Level::of(Affine::new([1.0, 0.0, 0.0, 2.0, 0.0, 0.0])).is_none());
         assert!(Level::of(cam(0.0, 0.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn a_retained_camera_keeps_coarse_tiles_below_exact_coverage_and_rejects_stale_tiles() {
+        let mut cache = TileCache::new(48, 8);
+        cache.begin([0.0; 4], 0);
+        let (level, _) = Level::of(cam(1.0, 0.0, 0.0)).unwrap();
+        let id = cache.level_id(level, false);
+        let key = TileKey { level: id, i: 1, j: 0 };
+        let slot = cache.slot_for(key).unwrap();
+        let viewport = Rect::new(0.0, 0.0, 48.0, 48.0);
+        let base = Rect::new(-32.0, 0.0, 16.0, 48.0);
+        let view = cam(1.0, -32.0, 0.0);
+        let covers = |cache: &mut TileCache, backed| cache.retained_camera_cover(view, viewport, base, backed, false);
+
+        cache.drawn(key, slot, false, false, false);
+        let (under, gap) = covers(&mut cache, 8);
+        assert_eq!(under.len(), 1);
+        assert!(
+            gap.is_some(),
+            "a coarse tile can fill a gap while the full-effect tile prepares"
+        );
+        cache.drawn(key, slot, true, true, false);
+        assert!(
+            covers(&mut cache, slot as usize).0.is_empty(),
+            "slot must have a GPU texture"
+        );
+        let (under, gap) = covers(&mut cache, 8);
+        assert!(gap.is_none());
+        assert_eq!(under.len(), 1);
+        assert_eq!(under[0].dst, Rect::new(16.0, 0.0, 64.0, 48.0));
+
+        cache.invalidate_all();
+        assert!(
+            covers(&mut cache, 8).0.is_empty(),
+            "a stale tile cannot cover the exposure"
+        );
+    }
+
+    #[test]
+    fn an_oversized_sparse_level_keeps_held_tiles_without_hiding_coarser_coverage() {
+        let mut cache = TileCache::new(48, 8);
+        cache.begin([0.0; 4], 0);
+        for scale in [4.0, 1.0, 0.125] {
+            let (level, _) = Level::of(cam(scale, 0.0, 0.0)).unwrap();
+            let id = cache.level_id(level, false);
+            let key = TileKey { level: id, i: 0, j: 0 };
+            let slot = cache.slot_for(key).unwrap();
+            cache.drawn(key, slot, true, true, false);
+        }
+        let view = cam(1.0, 0.0, 0.0);
+        let (under, gap) = cache.retained_camera_cover(view, Rect::new(0.0, 0.0, 192.0, 96.0), Rect::ZERO, 8, false);
+        assert_eq!(
+            under.len(),
+            2,
+            "the sparse 4x level and the 1x level cover the gap, and 1/8x is out of range"
+        );
+        assert_eq!(under[0].dst, Rect::new(0.0, 0.0, 48.0, 48.0));
+        assert_eq!(under[1].dst, Rect::new(0.0, 0.0, 12.0, 12.0));
+        assert!(gap.is_some());
+    }
+
+    #[test]
+    fn a_dense_retained_level_covers_the_gap_with_more_than_64_tiles() {
+        let mut cache = TileCache::new(48, 128);
+        cache.begin([0.0; 4], 0);
+        let level = cache.level_id(Level::ladder(4.0), false);
+        for j in 0..8 {
+            for i in 0..16 {
+                let key = TileKey { level, i, j };
+                let slot = cache.slot_for(key).unwrap();
+                cache.drawn(key, slot, true, true, false);
+            }
+        }
+        let paint = Rect::new(0.0, 0.0, 192.0, 96.0);
+        let (under, gap) = cache.retained_camera_cover(Affine::IDENTITY, paint, Rect::ZERO, 128, false);
+        assert_eq!(under.len(), 128);
+        assert!(gap.is_none());
+    }
+
+    #[test]
+    fn a_cold_camera_tile_reclaims_an_offscreen_slot() {
+        let mut cache = TileCache::new(48, 2);
+        cache.begin([0.0; 4], 0);
+        let level = cache.level_id(Level::ladder(1.0), false);
+        let visible = TileKey { level, i: 0, j: 0 };
+        let offscreen = TileKey { level, i: 8, j: 0 };
+        for key in [visible, offscreen] {
+            let slot = cache.slot_for(key).unwrap();
+            cache.drawn(key, slot, true, true, false);
+        }
+        let offscreen_slot = cache.get(&offscreen).unwrap().slot;
+        cache.begin([0.0; 4], 0);
+        let view = cam(1.0, 0.0, 0.0);
+        let (under, gap) = cache.retained_camera_cover(view, Rect::new(0.0, 0.0, 96.0, 48.0), Rect::ZERO, 2, false);
+        assert_eq!(under.len(), 1);
+        let job = cache.retained_camera_job(view, gap.unwrap(), 1.0).unwrap();
+        assert_eq!(cache.slot_for(job.key), Some(offscreen_slot));
+        assert!(cache.get(&visible).is_some());
+        assert!(cache.get(&offscreen).is_none());
     }
 
     #[test]
