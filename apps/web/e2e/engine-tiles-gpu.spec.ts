@@ -912,7 +912,13 @@ async function sample(
           let sawPause = false;
           let attempts = 0;
           let maxMs = 0;
-          let stats: { exact: boolean; drawn: number; pending: number };
+          let stats: {
+            exact: boolean;
+            drawn: number;
+            pending: number;
+            plan: number;
+            coarse: number;
+          };
           do {
             const started = performance.now();
             const outcome = engine.renderGpu?.(
@@ -926,7 +932,13 @@ async function sample(
             );
             maxMs = Math.max(maxMs, performance.now() - started);
             if (!outcome) throw new Error("no GPU renderer");
-            stats = { exact: outcome.exact, drawn: outcome.tiles_drawn, pending: outcome.pending };
+            stats = {
+              exact: outcome.exact,
+              drawn: outcome.tiles_drawn,
+              pending: outcome.pending,
+              plan: outcome.plan,
+              coarse: outcome.coarse,
+            };
             sawPause ||= outcome.in_progress;
             attempts++;
             requireOk(outcome);
@@ -1127,6 +1139,48 @@ for (const build of ["browser", "webgl"] as const) {
         build,
       );
       expect(frame?.pixel).toEqual(red);
+    });
+
+    test("camera motion after moving a reader returns to the tiled path", async ({ page }) => {
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      list.set(1, ROOT, {
+        flags: 0,
+        transform: [1, 0, 0, 1, 24, 24],
+        opacity: 1,
+        width: 64,
+        height: 64,
+        coarseBelow: 0,
+        reach: 0,
+        unsupported: 0,
+        paths: [{ kind: "rect", w: 64, h: 64, radii: [0, 0, 0, 0], smoothing: 0 }],
+        ops: [{ op: "backgroundBlur", paths: [0], evenOdd: false, radius: 12 }],
+        coarse: [],
+      });
+      const patch = new ListWriter(1, 2);
+      patch.transform(1, [1, 0, 0, 1, 28, 24]);
+      const motion = {
+        size: [160, 128],
+        pixel: [32, 32],
+        moving: true,
+        budget: 4,
+        editorViewport: true,
+      } satisfies Omit<Frame, "camera">;
+      const [, dragged, panned, zoomed] = await sample(
+        page,
+        [...list.finish()],
+        [
+          { ...motion, camera: [1, 0, 0, 1], moving: false, budget: 0 },
+          { ...motion, camera: [1, 0, 0, 1], patch: [...patch.finish()] },
+          { ...motion, camera: [1, 4, 0, 1] },
+          { ...motion, camera: [1.2, 4, 0, 1] },
+        ],
+        undefined,
+        build,
+      );
+      expect(dragged).toMatchObject({ plan: 2, drawn: 0, coarse: 1 });
+      expect(panned?.plan).not.toBe(2);
+      expect(zoomed?.plan).not.toBe(2);
     });
 
     test("a drag erases its selection where only the last frame showed it", async ({ page }) => {
