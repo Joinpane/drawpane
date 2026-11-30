@@ -284,6 +284,7 @@ test("a held pinch fills exposed glass coverage and then stops drawing", async (
   const port = Number(process.env.ENGINE_HELD_PINCH_PORT ?? 8971);
   const instance = await freshInstance(browser, { port, inspectorPort: port + 540 });
   type Probe = {
+    armed: boolean;
     calls: number;
     filled: number;
     first: Promise<Uint8Array> | undefined;
@@ -305,9 +306,40 @@ test("a held pinch fills exposed glass coverage and then stops drawing", async (
       localStorage.setItem("drawpane:engine-software", "allow");
     });
     await page.getByRole("button", { name: "New file" }).first().click();
-    await page.waitForFunction(() => (window as unknown as Debug).drawpane?.s.status === "live");
-    const point = await page.evaluate(() => {
-      const e = (window as unknown as Debug).drawpane;
+    await page.waitForFunction(() => {
+      const w = window as unknown as Debug;
+      return w.drawpane?.s.status === "live" && w.drawpaneEngineView?.last.n > 0;
+    });
+    const setup = await page.evaluate(() => {
+      const w = window as unknown as Debug;
+      const e = w.drawpane;
+      const view = w.drawpaneEngineView;
+      const probe: Probe = { armed: false, calls: 0, filled: 0, first: undefined, held: undefined };
+      w.heldPinch = probe;
+      const draw = view.draw.bind(view);
+      const ahead = view.ahead.bind(view);
+      // Prepare the exact anchor without baking an overview or prefetching newly exposed tiles.
+      // From the first pinch frame onward, Canvas and the engine use their normal budgets.
+      view.ahead = (...args) => (probe.first ? ahead(...args) : null);
+      view.draw = (...args) => {
+        probe.calls++;
+        const before = view.last.n;
+        if (!probe.armed) {
+          args[7] = true;
+          args[8] = 0;
+        }
+        const result = draw(...args);
+        if (probe.armed && !args[7] && args[1].zoom < 0.5 && view.last.n > before) {
+          if (probe.first) probe.filled += view.last.tiles.drawn;
+          else {
+            probe.first = view.pixels().then((pixels) => {
+              if (!pixels.ok) throw new Error(pixels.message);
+              return pixels.value;
+            });
+          }
+        }
+        return result;
+      };
       const { pageId } = e.s;
       if (!pageId) throw new Error("file is missing its page");
       e.createLayer("rect", { x: -5000, y: -5000, width: 10_000, height: 10_000 }, pageId, {
@@ -340,38 +372,19 @@ test("a held pinch fills exposed glass coverage and then stops drawing", async (
       if (!canvas) throw new Error("missing overlay canvas");
       const rect = canvas.getBoundingClientRect();
       const center = e.s.camera.toScreen({ x: 0, y: 0 });
-      return { x: rect.left + center.x, y: rect.top + center.y };
+      return { x: rect.left + center.x, y: rect.top + center.y, before: view.last.n };
     });
-    await page.waitForFunction(() => {
+    await page.waitForFunction((before) => {
       const w = window as unknown as Debug;
-      return w.drawpaneEngineView?.last.n > 0 && w.drawpaneFrames.exact;
-    });
+      return w.drawpaneEngineView.last.n > before && w.drawpaneFrames.exact;
+    }, setup.before);
     await page.evaluate(() => {
-      const w = window as unknown as Debug;
-      const view = w.drawpaneEngineView;
-      const probe: Probe = { calls: 0, filled: 0, first: undefined, held: undefined };
-      w.heldPinch = probe;
-      const draw = view.draw.bind(view);
-      view.draw = (...args) => {
-        probe.calls++;
-        const before = view.last.n;
-        const result = draw(...args);
-        if (!args[7] && args[1].zoom < 0.5 && view.last.n > before) {
-          if (probe.first) probe.filled += view.last.tiles.drawn;
-          else {
-            probe.first = view.pixels().then((pixels) => {
-              if (!pixels.ok) throw new Error(pixels.message);
-              return pixels.value;
-            });
-          }
-        }
-        return result;
-      };
+      (window as unknown as Debug).heldPinch.armed = true;
     });
     const touch = await page.context().newCDPSession(page);
     const fingers = (spread: number) => [
-      { id: 1, x: point.x - spread, y: point.y },
-      { id: 2, x: point.x + spread, y: point.y },
+      { id: 1, x: setup.x - spread, y: setup.y },
+      { id: 2, x: setup.x + spread, y: setup.y },
     ];
     await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: fingers(160) });
     await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: fingers(40) });
@@ -421,8 +434,15 @@ test("a held pinch fills exposed glass coverage and then stops drawing", async (
       }
       return { before, after };
     });
-    expect(error.before).toBeGreaterThan(0);
-    expect(error.after, JSON.stringify({ ...error, ...held })).toBeLessThan(error.before / 100);
+    const details = JSON.stringify({ ...error, ...held });
+    expect(
+      error.before,
+      `setup must expose at least 10,000 visibly different pixels. ${details}`,
+    ).toBeGreaterThanOrEqual(10_000);
+    expect(
+      error.after,
+      `the held pinch must fill the exposed region. ${details}`,
+    ).toBeLessThanOrEqual(1000);
     expect(held.filled).toBeGreaterThan(0);
     expect(held.quiet).toBe(12);
     expect(held.extraCalls).toBe(0);
