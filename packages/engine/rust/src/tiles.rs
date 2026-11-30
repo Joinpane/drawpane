@@ -1878,42 +1878,60 @@ impl TileCache {
         (pending as u32, queued as u32)
     }
 
-    /// Fills the part of `viewport` outside the retained frame using current exact tiles.
-    /// The retained frame lies above these tiles. The tile order prefers higher source
-    /// resolution and is independent of the requested zoom, so reversing a zoom keeps the
-    /// same source for a page region. The first gap is returned for a bake, or no rectangle
-    /// when the scan reaches its lookup limit.
+    /// Composites current stand-ins below the retained frame. Full-effect tiles sit above
+    /// ordinary stand-ins, with higher source resolution first when selecting either.
+    /// A gap in full-effect coverage may take one budgeted tile job.
     pub fn retained_camera_cover(
-        &self,
+        &mut self,
         view: Affine,
-        viewport: Rect,
+        paint: Rect,
         base: Rect,
         backed_slots: usize,
-    ) -> Result<Vec<Scaled>, Option<Rect>> {
-        let mut missing = rect_minus(viewport, &[base]);
+        overview_backed: bool,
+    ) -> (Vec<Scaled>, Option<Rect>) {
+        let mut missing = rect_minus(paint, &[base]);
         if missing.is_empty() {
-            return Ok(Vec::new());
+            return (Vec::new(), None);
         }
         let to_page = view.inverse();
-        let mut levels: Vec<_> = self.levels.iter().filter(|e| !e.overview).collect();
-        levels.sort_unstable_by(|a, b| b.level.scale.total_cmp(&a.level.scale).then(a.id.cmp(&b.id)));
+        let scale = view.as_coeffs()[0];
+        let overview = overview_backed.then(|| self.coarse_overview(scale)).flatten();
+        let mut levels = Vec::with_capacity(LEVELS);
+        for entry in self.levels.iter().copied() {
+            if entry.overview {
+                continue;
+            }
+            if stands_in(scale, entry.level.scale) {
+                let at = levels.partition_point(|other: &LevelEntry| other.level.scale >= entry.level.scale);
+                levels.insert(at, entry);
+            }
+        }
+        // The ordinary page overview can already stand in beyond the regular scale range.
+        if let Some(entry) = overview.and_then(|o| self.levels.iter().find(|e| e.id == o.id)) {
+            levels.push(*entry);
+        }
         let t = f64::from(self.tile);
-        let mut under = Vec::new();
+        let mut exact = Vec::new();
+        let mut coarse = Vec::new();
         let mut visits = 64;
         for l in levels {
             let grid = l.level.grid();
             let to_grid = grid * to_page;
-            let uncovered = missing
-                .iter()
-                .copied()
-                .reduce(|a, b| a.union(b))
-                .expect("nonempty coverage gaps");
+            let uncovered = missing.iter().copied().reduce(|a, b| a.union(b)).expect("coverage gap");
             let Some((i0, j0, i1, j1)) = self.span(to_grid.transform_rect_bbox(uncovered)) else {
                 continue;
             };
+            let (i0, j0, i1, j1) = if let Some(o) = overview.filter(|o| o.id == l.id) {
+                (i0.max(o.span.0), j0.max(o.span.1), i1.min(o.span.2), j1.min(o.span.3))
+            } else {
+                (i0, j0, i1, j1)
+            };
+            if i1 < i0 || j1 < j0 {
+                continue;
+            }
             let count = (i64::from(i1) - i64::from(i0) + 1) * (i64::from(j1) - i64::from(j0) + 1);
             if count > visits {
-                return Err(None);
+                continue;
             }
             visits -= count;
             let to_frame = view * grid.inverse();
@@ -1923,7 +1941,8 @@ impl TileCache {
                     let Some(e) = self
                         .tiles
                         .get(&key)
-                        .filter(|e| e.current() && e.exact && !e.reduced && (e.slot as usize) < backed_slots)
+                        .copied()
+                        .filter(|e| !e.stale && (l.overview || (e.slot as usize) < backed_slots))
                     else {
                         continue;
                     };
@@ -1932,34 +1951,50 @@ impl TileCache {
                     if !missing.iter().any(|r| overlaps(*r, dst)) {
                         continue;
                     }
-                    under.push(Scaled { slot: e.slot, dst });
-                    missing = missing.into_iter().flat_map(|r| rect_minus(r, &[dst])).collect();
-                    if missing.is_empty() {
-                        under.reverse();
-                        return Ok(under);
+                    let quad = Scaled { slot: e.slot, dst };
+                    if e.current() && e.exact && !e.reduced {
+                        self.pin_retained_tile(&key);
+                        exact.push(quad);
+                        missing = missing.into_iter().flat_map(|r| rect_minus(r, &[dst])).collect();
+                        if missing.is_empty() {
+                            exact.reverse();
+                            return (exact, None);
+                        }
+                    } else {
+                        coarse.push((key, quad));
                     }
                 }
             }
         }
-        Err(missing.first().copied())
+        let mut under = Vec::with_capacity(coarse.len() + exact.len());
+        let gap = missing.first().copied();
+        for (key, quad) in coarse {
+            if missing.iter().any(|r| overlaps(*r, quad.dst)) {
+                self.pin_retained_tile(&key);
+                under.push(quad);
+                missing = missing.into_iter().flat_map(|r| rect_minus(r, &[quad.dst])).collect();
+                if missing.is_empty() {
+                    break;
+                }
+            }
+        }
+        under.reverse();
+        under.extend(exact.into_iter().rev());
+        (under, gap)
     }
 
-    /// A whole frame may have switched backgrounds without touching the tile cache.
-    pub fn sync_retained_background(&mut self, background: [f32; 4]) {
-        if self.background != Some(background.map(f32::to_bits)) {
-            self.begin(background, self.halo);
+    fn pin_retained_tile(&mut self, key: &TileKey) {
+        self.touch(key);
+        if let Some(level) = self.levels.iter_mut().find(|e| e.id == key.level) {
+            level.used = self.frame;
         }
     }
 
-    /// A lower-resolution tile for newly exposed content. Only claim spare capacity so no
-    /// previously presented source can be removed by a cold render during the gesture.
+    /// A lower-resolution tile for newly exposed content. The normal slot eviction policy
+    /// can reclaim a tile outside the presented coverage.
     pub fn retained_camera_job(&mut self, view: Affine, gap: Rect, source_scale: f64) -> Option<Job> {
-        let level = Level::ladder(source_scale / 2.0);
-        let existing = self.levels.iter().find(|l| !l.overview && l.level == level);
-        if existing.is_none() && self.levels.len() >= LEVELS {
-            return None;
-        }
-        let id = existing.map(|l| l.id).unwrap_or_else(|| self.level_id(level, true));
+        let scale = view.as_coeffs()[0];
+        let level = Level::ladder((source_scale / 2.0).clamp(scale / 2.0, scale * 2.0));
         let p = (level.grid() * view.inverse()) * gap.center();
         let (i, j) = (
             (p.x / f64::from(self.tile)).floor(),
@@ -1969,10 +2004,21 @@ impl TileCache {
         if !(i.abs() < limit && j.abs() < limit) {
             return None;
         }
+        if self.levels.len() >= LEVELS
+            && !self
+                .levels
+                .iter()
+                .any(|e| !e.overview && (e.level == level || e.used < self.frame))
+        {
+            return None;
+        }
+        let id = self.level_id(level, true);
         let (i, j) = (i as i32, j as i32);
         let key = TileKey { level: id, i, j };
-        if self.tiles.get(&key).is_some_and(|e| e.current() && e.exact)
-            || !self.tiles.contains_key(&key) && self.free.is_empty() && self.slots as usize >= self.max_slots
+        if self
+            .tiles
+            .get(&key)
+            .is_some_and(|e| e.current() && e.exact && !e.reduced)
         {
             return None;
         }
@@ -2285,7 +2331,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retained_camera_uses_exact_tiles_only_for_exposed_coverage() {
+    fn a_retained_camera_keeps_coarse_tiles_below_exact_coverage_and_rejects_stale_tiles() {
         let mut cache = TileCache::new(48, 8);
         cache.begin([0.0; 4], 0);
         let (level, _) = Level::of(cam(1.0, 0.0, 0.0)).unwrap();
@@ -2295,18 +2341,74 @@ mod tests {
         let viewport = Rect::new(0.0, 0.0, 48.0, 48.0);
         let base = Rect::new(-32.0, 0.0, 16.0, 48.0);
         let view = cam(1.0, -32.0, 0.0);
-        let covers = |cache: &TileCache, backed| cache.retained_camera_cover(view, viewport, base, backed);
+        let covers = |cache: &mut TileCache, backed| cache.retained_camera_cover(view, viewport, base, backed, false);
 
         cache.drawn(key, slot, false, false, false);
-        assert!(covers(&cache, 8).is_err(), "a coarse tile has different optics");
+        let (under, gap) = covers(&mut cache, 8);
+        assert_eq!(under.len(), 1);
+        assert!(
+            gap.is_some(),
+            "a coarse tile can fill a gap while the full-effect tile prepares"
+        );
         cache.drawn(key, slot, true, true, false);
-        assert!(covers(&cache, slot as usize).is_err(), "slot must have a GPU texture");
-        let under = covers(&cache, 8).unwrap();
+        assert!(
+            covers(&mut cache, slot as usize).0.is_empty(),
+            "slot must have a GPU texture"
+        );
+        let (under, gap) = covers(&mut cache, 8);
+        assert!(gap.is_none());
         assert_eq!(under.len(), 1);
         assert_eq!(under[0].dst, Rect::new(16.0, 0.0, 64.0, 48.0));
 
         cache.invalidate_all();
-        assert!(covers(&cache, 8).is_err(), "a stale tile cannot cover the exposure");
+        assert!(
+            covers(&mut cache, 8).0.is_empty(),
+            "a stale tile cannot cover the exposure"
+        );
+    }
+
+    #[test]
+    fn an_oversized_level_cannot_hide_a_usable_stand_in() {
+        let mut cache = TileCache::new(48, 8);
+        cache.begin([0.0; 4], 0);
+        for scale in [4.0, 1.0, 0.125] {
+            let (level, _) = Level::of(cam(scale, 0.0, 0.0)).unwrap();
+            let id = cache.level_id(level, false);
+            let key = TileKey { level: id, i: 0, j: 0 };
+            let slot = cache.slot_for(key).unwrap();
+            cache.drawn(key, slot, true, true, false);
+        }
+        let view = cam(1.0, 0.0, 0.0);
+        let (under, gap) = cache.retained_camera_cover(view, Rect::new(0.0, 0.0, 192.0, 96.0), Rect::ZERO, 8, false);
+        assert_eq!(
+            under.len(),
+            1,
+            "the 4x scan is oversized and the 1/8x level is out of range"
+        );
+        assert_eq!(under[0].dst, Rect::new(0.0, 0.0, 48.0, 48.0));
+        assert!(gap.is_some());
+    }
+
+    #[test]
+    fn a_cold_camera_tile_reclaims_an_offscreen_slot() {
+        let mut cache = TileCache::new(48, 2);
+        cache.begin([0.0; 4], 0);
+        let level = cache.level_id(Level::ladder(1.0), false);
+        let visible = TileKey { level, i: 0, j: 0 };
+        let offscreen = TileKey { level, i: 8, j: 0 };
+        for key in [visible, offscreen] {
+            let slot = cache.slot_for(key).unwrap();
+            cache.drawn(key, slot, true, true, false);
+        }
+        let offscreen_slot = cache.get(&offscreen).unwrap().slot;
+        cache.begin([0.0; 4], 0);
+        let view = cam(1.0, 0.0, 0.0);
+        let (under, gap) = cache.retained_camera_cover(view, Rect::new(0.0, 0.0, 96.0, 48.0), Rect::ZERO, 2, false);
+        assert_eq!(under.len(), 1);
+        let job = cache.retained_camera_job(view, gap.unwrap(), 1.0).unwrap();
+        assert_eq!(cache.slot_for(job.key), Some(offscreen_slot));
+        assert!(cache.get(&visible).is_some());
+        assert!(cache.get(&offscreen).is_none());
     }
 
     #[test]

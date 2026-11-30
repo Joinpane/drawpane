@@ -661,12 +661,7 @@ export function Canvas({ interaction }: { interaction: Interaction }) {
         );
         engineCamera = s.camera;
         engineMoved = r.drawn && moving && !r.exact;
-        if (r.deferred) {
-          drewEngine = true;
-          contentDirty = true;
-          timing.exact = false;
-          schedule();
-        } else if (r.awaitingPreview) {
+        if (r.awaitingPreview) {
           drewEngine = true;
           contentDirty = false;
         } else if (r.drawn) {

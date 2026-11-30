@@ -154,6 +154,7 @@ test("reader motion waits for input and refines when drag, wheel or touch ends",
     drawpane: Editor;
     drawpaneEngineView: EngineView;
     drawpaneFrames: FrameStats;
+    engineDrawCalls: number;
   };
   try {
     const { page } = instance;
@@ -187,6 +188,16 @@ test("reader motion waits for input and refines when drag, wheel or touch ends",
       const w = window as unknown as Debug;
       return w.drawpaneEngineView?.last.n > 0 && w.drawpaneFrames.exact;
     });
+    await page.evaluate(() => {
+      const w = window as unknown as Debug;
+      w.engineDrawCalls = 0;
+      const view = w.drawpaneEngineView;
+      const draw = view.draw.bind(view);
+      view.draw = (...args) => {
+        w.engineDrawCalls++;
+        return draw(...args);
+      };
+    });
     await page.mouse.move(point.x, point.y);
     await page.mouse.down();
     await page.mouse.move(point.x + 30, point.y);
@@ -198,9 +209,9 @@ test("reader motion waits for input and refines when drag, wheel or touch ends",
         if (performance.now() >= until) throw new Error("reader did not start moving");
         await tick();
       }
-      const before = w.drawpaneEngineView.last.n;
+      const before = w.engineDrawCalls;
       for (let i = 0; i < 8; i++) await tick();
-      return w.drawpaneEngineView.last.n - before;
+      return w.engineDrawCalls - before;
     });
     expect(frames).toBe(0);
 
@@ -217,11 +228,11 @@ test("reader motion waits for input and refines when drag, wheel or touch ends",
       }, before);
     const waitForIdle = () =>
       page.evaluate(async () => {
-        const view = (window as unknown as Debug).drawpaneEngineView;
-        const before = view.last.n;
+        const w = window as unknown as Debug;
+        const before = w.engineDrawCalls;
         for (let i = 0; i < 8; i++)
           await new Promise<void>((done) => requestAnimationFrame(() => done()));
-        return view.last.n - before;
+        return w.engineDrawCalls - before;
       });
 
     const beforeDragWheel = await frameNumber();

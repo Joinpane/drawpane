@@ -79,8 +79,6 @@ export interface FrameStats {
   readonly exact: boolean;
   /** The frame reached the canvas (false: the canvas couldn't take it now; show another). */
   readonly presented: boolean;
-  /** Camera coverage is pending and the previous frame remains on screen. */
-  readonly deferred: boolean;
   /**
    * How a GPU frame was made (decision 0040, phase 2): from its own tiles, all there; with
    * stand-ins under tiles not drawn yet; drawn tile by tile straight into the frame (its tiles
@@ -231,7 +229,6 @@ function stats(o: Glue.Outcome, gpu = false): FrameStats {
     standin: o.standin,
     exact: gpu ? o.exact && !o.standin : !o.standin && o.coarse === 0 && o.specks === 0,
     presented: o.presented,
-    deferred: o.deferred,
     plan: PLANS[o.plan] ?? "tiles",
     tiles: {
       drawn: o.tiles_drawn,
