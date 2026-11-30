@@ -645,6 +645,8 @@ pub struct DrawStats {
     /// The frame reached the canvas (GPU, presenting): false when the canvas couldn't take it
     /// now (a timeout, an occluded window), so the caller shows its last picture or another.
     pub presented: bool,
+    /// The camera update is waiting for valid exposed pixels. The previous frame stays visible.
+    pub deferred: bool,
     /// Something on screen stands in for what isn't drawn yet (a stale tile, another level
     /// scaled, the last frame moved): not exact.
     pub standin: bool,

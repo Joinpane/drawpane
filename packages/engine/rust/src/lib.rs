@@ -79,6 +79,7 @@ pub struct Outcome {
     pub reduced: u32,
     /// The frame reached the canvas (a GPU frame with a canvas; always true otherwise).
     pub presented: bool,
+    pub deferred: bool,
     /// Something on screen stands in for what isn't drawn yet: not exact.
     pub standin: bool,
     /// How a GPU frame was made: 0 from its tiles, 1 with stand-ins, 2 direct, 3 unchanged.
@@ -146,6 +147,7 @@ impl Outcome {
             reduced: 0,
             specks: 0,
             presented: true,
+            deferred: false,
             standin: false,
             plan: 0,
             exact: false,
@@ -1088,6 +1090,7 @@ impl Engine {
                 let masks = self.core.gpu.as_ref().map(|g| g.masks.stats).unwrap_or_default();
                 let mut o = Outcome::stats(engine::FrameStats { draw, masks });
                 o.presented = draw.presented;
+                o.deferred = draw.deferred;
                 o.standin = draw.standin;
                 o.plan = draw.plan;
                 o.exact = draw.exact;

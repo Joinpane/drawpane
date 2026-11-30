@@ -591,6 +591,8 @@ export interface EngineDraw {
   readonly settled: boolean;
   /** An opening preview is already submitted. Its completion schedules the next slice. */
   readonly awaitingPreview?: boolean;
+  /** Camera coverage is still being drawn. Keep the previous submission visible. */
+  readonly deferred?: boolean;
 }
 
 const WAITING_FOR_COMPUTE: EngineDraw = {
@@ -2790,6 +2792,7 @@ export class EngineView {
     // shows: the frame is final but not exact, so it settles with a reason.
     if (f.reduced > 0 && !this.#limitReason)
       this.#limitReason = "a layer blur past the native limits uses reduced detail";
+    if (f.deferred) return { ...NOT_DRAWN, deferred: true };
     if (!f.presented) {
       if (++this.#unpresented >= UNPRESENTED) {
         return this.#handleGpuFailure(

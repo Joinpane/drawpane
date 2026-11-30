@@ -55,6 +55,8 @@ type Frame = {
   /** Idle tile slice (`renderGpuAhead`) run before the frame. */
   aheadBudget?: number;
   repeatUntilExact?: number;
+  repeatUntilPresented?: number;
+  comparePrevious?: boolean;
   freshReference?: boolean;
 };
 
@@ -912,8 +914,11 @@ async function sample(
           let sawPause = false;
           let attempts = 0;
           let maxMs = 0;
+          let deferred = 0;
+          let glassOps = 0;
           let stats: {
             exact: boolean;
+            presented: boolean;
             drawn: number;
             pending: number;
             plan: number;
@@ -934,24 +939,31 @@ async function sample(
             if (!outcome) throw new Error("no GPU renderer");
             stats = {
               exact: outcome.exact,
+              presented: outcome.presented,
               drawn: outcome.tiles_drawn,
               pending: outcome.pending,
               plan: outcome.plan,
               coarse: outcome.coarse,
             };
+            deferred += Number(outcome.deferred);
+            glassOps += outcome.glass_ops;
             sawPause ||= outcome.in_progress;
             attempts++;
             requireOk(outcome);
-            if (frame.repeatUntilExact && engine.gpuFinished) {
+            if ((frame.repeatUntilExact || frame.repeatUntilPresented) && engine.gpuFinished) {
               const finished = await engine.gpuFinished();
               if (finished && typeof finished === "object" && "ok" in finished)
                 requireOk(finished as never);
             }
-          } while (!stats.exact && attempts < (frame.repeatUntilExact ?? 1));
+          } while (
+            (!stats.exact && attempts < (frame.repeatUntilExact ?? 1)) ||
+            (!stats.presented && attempts < (frame.repeatUntilPresented ?? 1))
+          );
           const pixels = await engine.gpuPixels?.();
           if (!(pixels instanceof Uint8Array))
             throw new Error(pixels?.message ?? "no GPU readback");
-          const reference = frame.freshReference ? previousPixels : undefined;
+          const reference =
+            frame.freshReference || frame.comparePrevious ? previousPixels : undefined;
           const differingBytes = reference
             ? pixels.reduce(
                 (count, byte, at) => count + Number(byte !== reference[at]),
@@ -964,6 +976,8 @@ async function sample(
             ...stats,
             aheadDrawn,
             sawPause,
+            deferred,
+            glassOps,
             attempts,
             maxMs: Math.round(maxMs * 10) / 10,
             differingBytes,
@@ -985,6 +999,88 @@ async function sample(
 
 for (const build of ["browser", "webgl"] as const) {
   test.describe(`GPU tiles (${build})`, () => {
+    test("a cold camera exposure waits for glass pixels before presenting", async ({ page }) => {
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      const box = (id: number, x: number, w: number, ops: WireRecord["ops"]) => {
+        list.set(id, ROOT, {
+          flags: 0,
+          transform: [1, 0, 0, 1, x, 0],
+          opacity: 1,
+          width: w,
+          height: 160,
+          coarseBelow: 0,
+          reach: 0,
+          unsupported: 0,
+          paths: [{ kind: "rect", w, h: 160, radii: [0, 0, 0, 0], smoothing: 0 }],
+          ops,
+          coarse: [],
+        });
+      };
+      const cardX = 2200;
+      box(1, 0, cardX + 100, [
+        { op: "fill", path: 0, evenOdd: false, paint: { kind: "solid", color: [1, 0, 0, 1] } },
+      ]);
+      box(2, cardX, 100, [
+        { op: "backgroundBlur", paths: [0], evenOdd: false, radius: 12 },
+        {
+          op: "glass",
+          paths: [0],
+          evenOdd: false,
+          kind: 0,
+          inradius: 24,
+          angle: -45,
+          intensity: 40,
+          refraction: 40,
+          depth: 8,
+          dispersion: 10,
+          frost: 2,
+          splay: 0,
+          boxRadii: [0, 0, 0, 0],
+          boxSmoothing: [0, 0, 0, 0],
+        },
+      ]);
+      const target = {
+        camera: [1, 48 - cardX, 0, 1],
+        size: [256, 160],
+        pixel: [49, 70],
+        editorViewport: true,
+      } satisfies Partial<Frame>;
+      const [anchor, zoomed, returned, moving, refining, settled, reference] = await sample(
+        page,
+        [...list.finish()],
+        [
+          { ...target, camera: [1, 0, 0, 1], budget: 0, moving: false },
+          { ...target, camera: [1.5, 0, 0, 1], budget: 4, moving: true },
+          { ...target, camera: [1, 0, 0, 1], budget: 4, moving: true },
+          { ...target, budget: 8, moving: true, repeatUntilPresented: 30 },
+          { ...target, budget: -1, moving: false, comparePrevious: true },
+          { ...target, budget: 8, moving: false, repeatUntilExact: 30 },
+          { ...target, budget: 0, moving: false, freshReference: true },
+        ],
+        undefined,
+        build,
+      );
+      if (!anchor || !zoomed || !returned || !moving || !refining || !settled || !reference)
+        throw new Error("Expected frames for the entire camera change");
+      expect(anchor.exact).toBe(true);
+      expect(zoomed).toMatchObject({ exact: false, pending: 0, drawn: 0 });
+      expect(returned).toMatchObject({ exact: true, plan: 3, pending: 0, drawn: 0 });
+      expect(returned.pixel).toEqual(anchor.pixel);
+      expect(moving.deferred).toBeGreaterThan(0);
+      expect(moving.glassOps).toBeGreaterThan(0);
+      expect(moving.presented).toBe(true);
+      expect(moving.exact).toBe(false);
+      expect(moving.pending).toBe(0);
+      expect(moving.pixel[3]).toBe(255);
+      expect(refining.exact).toBe(false);
+      expect(refining.pending).toBeGreaterThan(0);
+      expect(refining.differingBytes).toBe(0);
+      expect(settled.exact).toBe(true);
+      expect(reference.exact).toBe(true);
+      expect(reference.differingBytes).toBe(0);
+    });
+
     test("a rejected hardware-budget resize preserves the directly presented front buffer", async ({
       page,
       browserName,
@@ -1144,7 +1240,7 @@ for (const build of ["browser", "webgl"] as const) {
     test("camera motion after moving a reader returns to the tiled path", async ({ page }) => {
       const list = new ListWriter(0xffffffff, 1);
       list.reset();
-      list.set(1, ROOT, {
+      const reader: WireRecord = {
         flags: 0,
         transform: [1, 0, 0, 1, 24, 24],
         opacity: 1,
@@ -1154,11 +1250,24 @@ for (const build of ["browser", "webgl"] as const) {
         reach: 0,
         unsupported: 0,
         paths: [{ kind: "rect", w: 64, h: 64, radii: [0, 0, 0, 0], smoothing: 0 }],
-        ops: [{ op: "backgroundBlur", paths: [0], evenOdd: false, radius: 12 }],
+        ops: [
+          { op: "backgroundBlur", paths: [0], evenOdd: false, radius: 12 },
+          {
+            op: "fill",
+            path: 0,
+            evenOdd: false,
+            paint: { kind: "solid", color: [0.2, 0.6, 0.8, 0.6] },
+          },
+        ],
         coarse: [],
-      });
+      };
+      list.set(1, ROOT, reader);
       const patch = new ListWriter(1, 2);
-      patch.transform(1, [1, 0, 0, 1, 28, 24]);
+      const moved = [1, 0, 0, 1, 28, 24] as const;
+      patch.transform(1, moved);
+      const reset = new ListWriter(1, 2);
+      reset.reset();
+      reset.set(1, ROOT, { ...reader, transform: moved });
       const motion = {
         size: [160, 128],
         pixel: [32, 32],
@@ -1166,7 +1275,8 @@ for (const build of ["browser", "webgl"] as const) {
         budget: 4,
         editorViewport: true,
       } satisfies Omit<Frame, "camera">;
-      const [, dragged, panned, zoomed] = await sample(
+      const rest: Frame = { ...motion, camera: [1.2, 4, 0, 1], moving: false, budget: 0 };
+      const [, dragged, panned, zoomed, settled, reference] = await sample(
         page,
         [...list.finish()],
         [
@@ -1174,13 +1284,17 @@ for (const build of ["browser", "webgl"] as const) {
           { ...motion, camera: [1, 0, 0, 1], patch: [...patch.finish()] },
           { ...motion, camera: [1, 4, 0, 1] },
           { ...motion, camera: [1.2, 4, 0, 1] },
+          rest,
+          { ...rest, freshReference: true, patch: [...reset.finish()] },
         ],
         undefined,
         build,
       );
       expect(dragged).toMatchObject({ plan: 2, drawn: 0, coarse: 1 });
-      expect(panned?.plan).not.toBe(2);
-      expect(zoomed?.plan).not.toBe(2);
+      expect([0, 1]).toContain(panned?.plan);
+      expect([0, 1]).toContain(zoomed?.plan);
+      expect(settled?.exact).toBe(true);
+      expect(reference).toMatchObject({ exact: true, differingBytes: 0 });
     });
 
     test("a drag erases its selection where only the last frame showed it", async ({ page }) => {

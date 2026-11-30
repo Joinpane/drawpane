@@ -661,7 +661,12 @@ export function Canvas({ interaction }: { interaction: Interaction }) {
         );
         engineCamera = s.camera;
         engineMoved = r.drawn && moving && !r.exact;
-        if (r.awaitingPreview) {
+        if (r.deferred) {
+          drewEngine = true;
+          contentDirty = true;
+          timing.exact = false;
+          schedule();
+        } else if (r.awaitingPreview) {
           drewEngine = true;
           contentDirty = false;
         } else if (r.drawn) {
@@ -739,7 +744,7 @@ export function Canvas({ interaction }: { interaction: Interaction }) {
                 contentDirty = true;
                 schedule();
               },
-              Math.max(0, notchUntil - performance.now()),
+              Math.max(0, Math.ceil(notchUntil - performance.now()) + 1),
             );
           }
         }

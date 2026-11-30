@@ -1857,6 +1857,8 @@ pub struct Gpu {
     /// When the camera last moved or changed (`note_input`), and the view and size it changed to.
     last_input_ms: f64,
     input_view: Option<([u64; 6], (u32, u32))>,
+    /// The camera last shown by scaling the retained exact frame in `cur`.
+    retained_camera_view: Option<Last>,
     overview_page: Option<OverviewPage>,
     /// Tile cooperatively paused mid-walk so no single frame stalls past its CPU budget.
     pending_tile: Option<PendingTile>,
@@ -2814,6 +2816,7 @@ impl Gpu {
             direct_motion: None,
             last_input_ms: 0.0,
             input_view: None,
+            retained_camera_view: None,
             overview_page: None,
             pending_tile: None,
             pending_whole: None,
@@ -4326,6 +4329,7 @@ impl Gpu {
         self.last = None;
         self.last_scale = None;
         self.shown = None;
+        self.retained_camera_view = None;
         self.direct_slices = None;
         self.set_cur_page(false);
     }
@@ -4352,6 +4356,7 @@ impl Gpu {
         self.tiles.clear();
         self.drop_overview_page();
         self.shown = None;
+        self.retained_camera_view = None;
     }
 
     pub fn clear_view_caches(&mut self) {
@@ -5924,6 +5929,7 @@ impl Gpu {
         }
         let mut scales: Vec<f64> = self.tiles.levels().iter().map(|(_, l)| l.scale).collect();
         scales.extend(self.last.map(|l| l.view.as_coeffs()[0]));
+        scales.extend(self.retained_camera_view.map(|l| l.view.as_coeffs()[0]));
         if let Some(scale) = self.wide_blur_scale() {
             scales.push(scale);
             scales.push(scale * 0.5);
@@ -5946,7 +5952,7 @@ impl Gpu {
         self.check()?;
         self.pass_budget = None;
         let mut stats = DrawStats::default();
-        let Some(last) = self.last else {
+        let Some(last) = self.last() else {
             return Ok(stats);
         };
         // Only once the view's own whole frame is shown: until then nothing here, so the caller
@@ -6130,7 +6136,19 @@ impl Gpu {
         if let Some(shown) = self.present_finished_whole(view_bits, size, inputs) {
             return shown;
         }
-        let mut stats = self.present_motion_standin(view, background, size.0, size.1, t0, submits0, false)?;
+        if self.shown == Some((inputs.generation, inputs.bg_bits, true))
+            && let Some(frame) = self.retained_camera_frame(view, size)
+        {
+            let stats = DrawStats {
+                standin: true,
+                plan: 1,
+                pending: 1,
+                in_progress: true,
+                ..DrawStats::default()
+            };
+            return self.repeat_retained_camera(frame, stats, t0, submits0);
+        }
+        let mut stats = self.present_motion_standin(view, background, size.0, size.1, t0, submits0, false, None)?;
         stats.pending = stats.pending.max(1);
         stats.in_progress = true;
         Ok(stats)
@@ -8598,6 +8616,9 @@ impl Gpu {
             stats.exact = true;
             stats.plan = 3;
             let stats = self.finish_frame(self.cur.expect("unchanged frame"), stats, t0, submits0, None)?;
+            if stats.presented {
+                self.retained_camera_view = None;
+            }
             return Ok(WholeStart::Unchanged(stats));
         }
         let dst = self.next_frame();
@@ -8815,6 +8836,186 @@ impl Gpu {
         Ok(stats)
     }
 
+    /// Reprojects a complete exact frame for a covered camera move. The same source stays in
+    /// `cur` throughout the gesture, so each presentation samples the original rendered glass
+    /// once. The current camera is saved separately for the refinement pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_retained_camera(
+        &mut self,
+        store: &Store,
+        view: Affine,
+        size: (u32, u32),
+        generation: u64,
+        background: [f32; 4],
+        options: TiledOptions,
+        halo_for_tile: impl FnOnce(Affine, Rect) -> Option<i32>,
+    ) -> Option<Result<DrawStats>> {
+        let last = self.last?;
+        let shown = self.shown?;
+        if self.cur.is_none()
+            || shown != (generation, background.map(f32::to_bits), true)
+            || size != last.size
+            || store.provisional_shown().is_some()
+            || self.pending_images.keys().next().is_some()
+            || !options.moving && (view != last.view || self.retained_camera_view.is_none())
+        {
+            return None;
+        }
+        if view == last.view {
+            let stats = DrawStats {
+                exact: true,
+                plan: 3,
+                ..DrawStats::default()
+            };
+            let result = self.finish_frame(self.cur.expect("retained frame"), stats, now(), self.submits, None);
+            if result.as_ref().is_ok_and(|stats| stats.presented) {
+                self.retained_camera_view = None;
+            }
+            return Some(result);
+        }
+        let budget_ms = options.budget_ms;
+        let [w, h] = [f64::from(size.0), f64::from(size.1)];
+        let viewport = Rect::new(0.0, 0.0, w, h);
+        let base = (view * last.view.inverse()).transform_rect_bbox(viewport);
+        // Background outside the page's paint bounds needs no cached tile. The extra pixel
+        // covers antialiasing on the device grid.
+        let (bounds, pad) = store.bounds_and_pad(crate::store::ROOT);
+        let paint = bounds.map_or(Rect::ZERO, |r| {
+            view.transform_rect_bbox(r.inflate(pad, pad))
+                .inflate(1.0, 1.0)
+                .intersect(viewport)
+        });
+        self.tiles.sync_retained_background(background);
+        let backed_slots = self.pages.len() * self.per_page() as usize;
+        let under = match self.tiles.retained_camera_cover(view, paint, base, backed_slots) {
+            Ok(under) => under,
+            Err(gap) => {
+                let t0 = now();
+                let submits0 = self.submits;
+                let mut stats = DrawStats {
+                    deferred: true,
+                    standin: true,
+                    plan: 1,
+                    pending: 1,
+                    ..DrawStats::default()
+                };
+                if let Some(gap) = gap
+                    && budget_ms > 0.0
+                    && store.nodes.len() <= 512
+                    && !self.gpu_behind(0)
+                {
+                    self.abort_pending_whole();
+                    self.abort_wide_blur_building();
+                    if self.pages.is_empty() && self.pending_tile.is_none() {
+                        self.fit_tiles(store.limits.tile_bytes);
+                    }
+                    if let Some(job) = self.tiles.retained_camera_job(view, gap, last.view.as_coeffs()[0]) {
+                        let inputs = Self::inputs(store, generation, background);
+                        let result = self.step_retained_tile(
+                            store,
+                            &job,
+                            inputs,
+                            background,
+                            t0 + self.walk_budget_ms(budget_ms),
+                            halo_for_tile,
+                            &mut stats,
+                        );
+                        if let Err(error) = result
+                            && error.code != ErrorCode::Limit
+                        {
+                            return Some(Err(error));
+                        }
+                    }
+                }
+                stats.cpu_ms = now() - t0;
+                stats.submits = self.submits.saturating_sub(submits0);
+                if stats.submits > 0 {
+                    self.note_submitted();
+                }
+                return Some(Ok(stats));
+            }
+        };
+        self.ensure_compositor();
+        // At the first still frame, ahead work must target the requested camera and not the
+        // source this frame sampled. `cur` and `last` still describe that source for compositing.
+        let result = self.present_motion_standin(
+            view,
+            background,
+            size.0,
+            size.1,
+            now(),
+            self.submits,
+            false,
+            Some(under),
+        );
+        Some(match result {
+            Err(error) if error.code == ErrorCode::Limit => Ok(DrawStats {
+                deferred: true,
+                standin: true,
+                plan: 1,
+                pending: 1,
+                ..DrawStats::default()
+            }),
+            result => result,
+        })
+    }
+
+    fn retained_camera_frame(&self, view: Affine, size: (u32, u32)) -> Option<usize> {
+        let last = self.retained_camera_view?;
+        self.screen.standin.filter(|_| last.view == view && last.size == size)
+    }
+
+    fn repeat_retained_camera(&mut self, frame: usize, stats: DrawStats, t0: f64, submits0: u32) -> Result<DrawStats> {
+        let result = self.finish_frame(frame, stats, t0, submits0, None)?;
+        self.screen.standin = Some(frame);
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_retained_tile(
+        &mut self,
+        store: &Store,
+        job: &crate::tiles::Job,
+        inputs: DrawInputs,
+        background: [f32; 4],
+        deadline: f64,
+        halo_for_tile: impl FnOnce(Affine, Rect) -> Option<i32>,
+        stats: &mut DrawStats,
+    ) -> Result<()> {
+        if self
+            .pending_tile
+            .as_ref()
+            .is_some_and(|p| p.key != job.key || p.inputs != inputs || p.rough || p.coarse_readers || p.wide_degraded)
+        {
+            self.abort_pending_tile();
+        }
+        let resume = self.pending_tile.is_some();
+        let halo = match self.pending_tile.as_ref() {
+            Some(tile) => tile.halo,
+            None => {
+                let tile = Rect::new(0.0, 0.0, f64::from(TILE), f64::from(TILE));
+                let Some(halo) = halo_for_tile(job.view, tile) else {
+                    return Ok(());
+                };
+                halo
+            }
+        };
+        self.check()?;
+        self.deadline_ms = Some(deadline);
+        self.passes_at = self.passes;
+        self.pass_budget = Some(MOVING_PASSES);
+        let step = if resume {
+            self.resume_pending_tile(store, stats)
+        } else {
+            self.readers.drop_glass_mask_atlas();
+            let mut verbs = store.limits.frame_verbs;
+            self.start_slot_tile(store, job, false, false, halo, background, inputs, stats, &mut verbs)
+        };
+        self.deadline_ms = None;
+        self.pass_budget = None;
+        step.map(|_| ())
+    }
+
     /// Presents the last frame warped to `view` (or the background) when a budgeted moving frame
     /// hits a limit: a composite of one quad, never a whole-view replay. `cur` and `last` keep the
     /// sharp frame it was warped from, so the next frame warps from that again; a read-back shows
@@ -8830,6 +9031,7 @@ impl Gpu {
         t0: f64,
         submits0: u32,
         timestamp_started: bool,
+        retained: Option<Vec<Scaled>>,
     ) -> Result<DrawStats> {
         self.abort_pending_tile();
         self.scene.reset();
@@ -8838,10 +9040,12 @@ impl Gpu {
         }
         let dst = self.next_frame();
         self.ensure_frame(dst, w, h)?;
+        let keep_source = retained.is_some();
         let mut comp = Composite {
             exact: false,
             complete: false,
             pending: 1,
+            under: retained.unwrap_or_default(),
             ..Composite::default()
         };
         if self.cur.is_some()
@@ -8855,7 +9059,7 @@ impl Gpu {
         let mut stats = DrawStats {
             standin: true,
             plan: 1,
-            pending: 1,
+            pending: u32::from(!keep_source),
             held: self.tiles.len() as u32,
             evicted: self.tiles.stats.evicted,
             ..DrawStats::default()
@@ -8864,6 +9068,9 @@ impl Gpu {
         let encoder = self.composite(&comp, dst, background, w, h, false, &mut stats)?;
         stats.render_ms += now() - t1;
         let stats = self.finish_frame(dst, stats, t0, submits0, encoder)?;
+        if !stats.presented {
+            return Ok(stats);
+        }
         if self.cur.is_none() {
             self.cur = Some(dst);
             self.direct_slices = None;
@@ -8871,7 +9078,12 @@ impl Gpu {
         } else {
             self.screen.standin = Some(dst);
         }
-        self.shown = None;
+        if keep_source {
+            self.retained_camera_view = Some(Last { view, size: (w, h) });
+        } else {
+            self.shown = None;
+            self.retained_camera_view = None;
+        }
         Ok(stats)
     }
 
@@ -8975,7 +9187,7 @@ impl Gpu {
                 match $result {
                     Ok(value) => value,
                     Err(e) if standin_on_limit && e.code == ErrorCode::Limit => {
-                        return self.present_motion_standin(view, background, w, h, t0, submits0, true);
+                        return self.present_motion_standin(view, background, w, h, t0, submits0, true, None);
                     }
                     Err(e) => return Err(e),
                 }
@@ -8999,7 +9211,7 @@ impl Gpu {
             coarse_moving,
         ) else {
             if standin_on_limit {
-                return self.present_motion_standin(view, background, w, h, t0, submits0, false);
+                return self.present_motion_standin(view, background, w, h, t0, submits0, false, None);
             }
             return Err(EngineError::limit("a camera the tiles can't follow (too far out)"));
         };
@@ -9024,7 +9236,7 @@ impl Gpu {
             if slice.is_some() || self.direct_motion.as_ref().is_some_and(|m| m.pending.is_empty()) {
                 // This frame already covers the view. Replanning can change the tile path as
                 // scratch fills and empties, so keep the pixels until they can be refined.
-                let (pending, reduced) = slice.map_or((1, 0), |s| {
+                let (pending, reduced) = slice.map_or((0, 0), |s| {
                     (
                         plan.visible.len().saturating_sub(s.done.len()) as u32,
                         s.reduced.len() as u32,
@@ -9082,7 +9294,11 @@ impl Gpu {
             if !options.moving && options.budget_ms < 0.0 {
                 stats.queued = self.tiles.overview_left(scale);
             }
-            return self.finish_frame(self.cur.expect("unchanged frame"), stats, t0, submits0, None);
+            let stats = self.finish_frame(self.cur.expect("unchanged frame"), stats, t0, submits0, None)?;
+            if stats.presented {
+                self.retained_camera_view = None;
+            }
+            return Ok(stats);
         }
         self.begin_frame_timestamp();
         let dst = self.next_frame();
@@ -9687,6 +9903,23 @@ impl Gpu {
             } else {
                 1
             };
+            // This camera already has a complete, full-effect stand-in. Wait for its exact
+            // tiles instead of letting a partial rest composite replace that picture with
+            // the overview or a coarser level. Slot bakes above remain available to `ahead`.
+            if !options.moving
+                && comp.pending > 0
+                && selection.is_none()
+                && late.is_empty()
+                && same_inputs
+                && self.retained_camera_frame(view, (w, h)) == Some(dst)
+            {
+                stats.exact = false;
+                stats.reduced = 0;
+                stats.standin = true;
+                stats.plan = 1;
+                stats.held = self.tiles.len() as u32;
+                return self.repeat_retained_camera(dst, stats, t0, submits0);
+            }
             let fuse_present = late.is_empty() && selection.is_none();
             present_encoder = self.composite(&comp, dst, background, w, h, !fuse_present, &mut stats)?;
             stats.render_ms += now() - t1;
@@ -9697,6 +9930,7 @@ impl Gpu {
                     && n > 0
                     && (self.passes.wrapping_sub(self.passes_at) >= MOVING_PASSES || now() >= bake_t0 + walk_budget)
                 {
+                    unfinished_must = true;
                     direct_exact = false;
                     break;
                 }
@@ -9755,7 +9989,7 @@ impl Gpu {
                 if let Err(e) = dragged {
                     self.scene.reset();
                     if standin_on_limit && e.code == ErrorCode::Limit {
-                        return self.present_motion_standin(view, background, w, h, t0, submits0, true);
+                        return self.present_motion_standin(view, background, w, h, t0, submits0, true, None);
                     }
                     return Err(e);
                 }
@@ -9789,6 +10023,20 @@ impl Gpu {
         }
         stats.direct = plan.direct || !late.is_empty();
         stats.standin = !stats.exact;
+        // Only must-fill work can run on the same camera while it is moving. Leave the caller
+        // waiting when coverage is complete and the remaining work needs the rest policy.
+        if wants_motion_tiles
+            && !opening
+            && !unfinished_must
+            && self.pending_tile.is_none()
+            && self
+                .direct_motion
+                .as_ref()
+                .is_none_or(|motion| motion.pending.is_empty())
+        {
+            stats.pending = 0;
+            stats.queued = 0;
+        }
         stats.held = self.tiles.len() as u32;
         stats.evicted = self.tiles.stats.evicted;
         let stats = self.finish_frame(dst, stats, t0, submits0, present_encoder)?;
@@ -9797,7 +10045,9 @@ impl Gpu {
         self.last = Some(Last { view, size: (w, h) });
         self.last_scale = Some(scale);
         self.whole_samples = None;
-        self.set_shown(generation, bg_bits, stats.exact);
+        // The caller also checks the reader halo for this view. Keep an unverified frame out
+        // of the exact retained sources even when every tile reported itself exact.
+        self.set_shown(generation, bg_bits, stats.exact && allow_direct);
         if direct_sliced && let Some(s) = self.direct_slices.as_mut() {
             s.frame = dst;
             s.slowest_ms = s.slowest_ms.max(slowest_tile.unwrap_or(0.0));
@@ -9871,12 +10121,13 @@ impl Gpu {
 
     fn set_shown(&mut self, generation: u64, background: [u32; 4], exact: bool) {
         self.shown = Some((generation, background, exact));
+        self.retained_camera_view = None;
         self.tiles.frame_drawn();
     }
 
     /// The frame last shown: the view it was drawn under and its size.
     pub fn last(&self) -> Option<Last> {
-        self.last
+        self.retained_camera_view.or(self.last)
     }
 
     /// Whether the frame shown was drawn over an opaque background (so every pixel is opaque).
@@ -9907,7 +10158,7 @@ impl Gpu {
         self.abort_pending_whole();
         self.pass_budget = None;
         let mut stats = DrawStats::default();
-        let Some(last) = self.last else {
+        let Some(last) = self.last() else {
             return Ok(stats);
         };
         let inputs = Self::inputs(store, generation, background);

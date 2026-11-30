@@ -24,6 +24,7 @@ export class Outcome {
   readonly specks: number;
   readonly reduced: number;
   readonly presented: boolean;
+  readonly deferred: boolean;
   readonly standin: boolean;
   readonly plan: number;
   readonly exact: boolean;
