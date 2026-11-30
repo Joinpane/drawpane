@@ -2031,11 +2031,12 @@ impl TileCache {
         let id = self.level_id(level, true);
         let (i, j) = (i as i32, j as i32);
         let key = TileKey { level: id, i, j };
-        if self
-            .tiles
-            .get(&key)
-            .is_some_and(|e| e.current() && e.exact && !e.reduced)
-        {
+        let blocked = match self.tiles.get(&key) {
+            // A full, current tile can be inexact, but repeating it cannot improve it.
+            Some(tile) => tile.current(),
+            None => self.free.is_empty() && self.slots as usize >= self.max_slots && self.victim().is_none(),
+        };
+        if blocked {
             return None;
         }
         Some(Job {
@@ -2444,6 +2445,16 @@ mod tests {
         assert_eq!(cache.slot_for(job.key), Some(offscreen_slot));
         assert!(cache.get(&visible).is_some());
         assert!(cache.get(&offscreen).is_none());
+        cache.drawn(job.key, offscreen_slot, false, true, true);
+        assert!(
+            cache.retained_camera_job(view, gap.unwrap(), 1.0).is_none(),
+            "a full, reduced tile cannot improve by drawing it again"
+        );
+        let next_gap = Rect::new(96.0, 0.0, 144.0, 48.0);
+        assert!(
+            cache.retained_camera_job(view, next_gap, 1.0).is_none(),
+            "the full cache has no slot that can be reclaimed without losing coverage"
+        );
     }
 
     #[test]

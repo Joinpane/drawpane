@@ -8893,16 +8893,14 @@ impl Gpu {
         // every requested camera still gets a picture from the sources already available.
         if let Some(gap) = gap
             && budget_ms > 0.0
-            && !self.gpu_behind(1)
         {
-            self.abort_pending_whole();
-            self.abort_wide_blur_building();
             if self.pages.is_empty() && self.pending_tile.is_none() {
                 self.fit_tiles(store.limits.tile_bytes);
             }
-            if let Some(job) = self.tiles.retained_camera_job(view, gap, last.view.as_coeffs()[0]) {
+            let source_scale = last.view.as_coeffs()[0];
+            if let Some(job) = self.tiles.retained_camera_job(view, gap, source_scale) {
                 let inputs = Self::inputs(store, generation, background);
-                let result = self.step_retained_tile(
+                match self.step_retained_tile(
                     store,
                     &job,
                     inputs,
@@ -8910,15 +8908,23 @@ impl Gpu {
                     t0 + self.walk_budget_ms(budget_ms),
                     halo_for_tile,
                     &mut stats,
-                );
-                if let Err(error) = result
-                    && error.code != ErrorCode::Limit
-                {
-                    return Some(Err(error));
+                ) {
+                    Ok(Some(TileStep::Paused)) => stats.pending = 1,
+                    Ok(Some(TileStep::Complete)) => {
+                        let next_gap;
+                        (under, next_gap) = self.retained_cover(view, paint, base);
+                        // A completed tile can expose the next job. Its halo is checked on
+                        // the next slice, so a refusal there ends this input's continuation.
+                        stats.pending = u32::from(
+                            next_gap
+                                .is_some_and(|gap| self.tiles.retained_camera_job(view, gap, source_scale).is_some()),
+                        );
+                    }
+                    Err(error) if error.code != ErrorCode::Limit => return Some(Err(error)),
+                    _ => {}
                 }
-                if stats.tiles_drawn > 0 {
-                    (under, _) = self.retained_cover(view, paint, base);
-                }
+            } else {
+                self.abort_pending_tile();
             }
         } else if gap.is_none() {
             self.abort_pending_tile();
@@ -8979,7 +8985,7 @@ impl Gpu {
         deadline: f64,
         halo_for_tile: impl FnOnce(Affine, Rect) -> Option<i32>,
         stats: &mut DrawStats,
-    ) -> Result<()> {
+    ) -> Result<Option<TileStep>> {
         if self
             .pending_tile
             .as_ref()
@@ -8993,12 +8999,18 @@ impl Gpu {
             None => {
                 let tile = Rect::new(0.0, 0.0, f64::from(TILE), f64::from(TILE));
                 let Some(halo) = halo_for_tile(job.view, tile) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 halo
             }
         };
         self.check()?;
+        // The job passed the halo and cache checks. Retry when the GPU has caught up.
+        if self.gpu_behind(1) {
+            return Ok(Some(TileStep::Paused));
+        }
+        self.abort_pending_whole();
+        self.abort_wide_blur_building();
         self.deadline_ms = Some(deadline);
         self.passes_at = self.passes;
         self.pass_budget = Some(MOVING_PASSES);
@@ -9011,7 +9023,7 @@ impl Gpu {
         };
         self.deadline_ms = None;
         self.pass_budget = None;
-        step.map(|_| ())
+        step.map(Some)
     }
 
     /// Presents the last frame warped to `view` (or the background) when a budgeted moving frame
@@ -9060,7 +9072,9 @@ impl Gpu {
         stats.standin = true;
         stats.exact = false;
         stats.plan = 1;
-        stats.pending = u32::from(!keep_source);
+        if !keep_source {
+            stats.pending = 1;
+        }
         stats.held = self.tiles.len() as u32;
         stats.evicted = self.tiles.stats.evicted;
         let t1 = now();

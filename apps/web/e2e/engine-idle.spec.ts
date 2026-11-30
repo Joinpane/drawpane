@@ -274,3 +274,159 @@ test("reader motion waits for input and refines when drag, wheel or touch ends",
     await instance.stop();
   }
 });
+
+test("a held pinch fills exposed glass coverage and then stops drawing", async ({
+  browser,
+  browserName,
+}) => {
+  test.skip(!!process.env.E2E_BASE_URL || browserName !== "chromium", "Needs local touch input.");
+  test.setTimeout(120_000);
+  const port = Number(process.env.ENGINE_HELD_PINCH_PORT ?? 8971);
+  const instance = await freshInstance(browser, { port, inspectorPort: port + 540 });
+  type Probe = {
+    calls: number;
+    filled: number;
+    first: Promise<Uint8Array> | undefined;
+    held: Uint8Array | undefined;
+  };
+  type Debug = {
+    drawpane: Editor;
+    drawpaneEngineView: EngineView;
+    drawpaneFrames: FrameStats;
+    heldPinch: Probe;
+  };
+  try {
+    const { page } = instance;
+    await page.setViewportSize({ width: 1000, height: 650 });
+    await page.evaluate(() => {
+      localStorage.setItem("drawpane:debug", "1");
+      localStorage.setItem("drawpane:renderer", "engine");
+      localStorage.setItem("drawpane:engine-present", "readback");
+      localStorage.setItem("drawpane:engine-software", "allow");
+    });
+    await page.getByRole("button", { name: "New file" }).first().click();
+    await page.waitForFunction(() => (window as unknown as Debug).drawpane?.s.status === "live");
+    const point = await page.evaluate(() => {
+      const e = (window as unknown as Debug).drawpane;
+      const { pageId } = e.s;
+      if (!pageId) throw new Error("file is missing its page");
+      e.createLayer("rect", { x: -5000, y: -5000, width: 10_000, height: 10_000 }, pageId, {
+        fills: [{ type: "solid", color: "#285aa2", opacity: 1 }],
+      });
+      for (let x = -3000; x <= 3000; x += 250) {
+        e.createLayer("rect", { x, y: -5000, width: 100, height: 10_000 }, pageId, {
+          fills: [{ type: "solid", color: "#d77d43", opacity: 1 }],
+        });
+      }
+      e.createLayer("rect", { x: -70, y: -50, width: 140, height: 100 }, pageId, {
+        effects: [
+          { type: "background-blur", radius: 14 },
+          {
+            type: "glass",
+            angle: -45,
+            intensity: 40,
+            refraction: 40,
+            depth: 8,
+            dispersion: 0,
+            frost: 4,
+            splay: 0,
+          },
+        ],
+      });
+      e.select([]);
+      e.zoomTo(1);
+      e.centerOn({ x: 0, y: 0 });
+      const canvas = document.querySelector('[data-canvas-role="overlay"]');
+      if (!canvas) throw new Error("missing overlay canvas");
+      const rect = canvas.getBoundingClientRect();
+      const center = e.s.camera.toScreen({ x: 0, y: 0 });
+      return { x: rect.left + center.x, y: rect.top + center.y };
+    });
+    await page.waitForFunction(() => {
+      const w = window as unknown as Debug;
+      return w.drawpaneEngineView?.last.n > 0 && w.drawpaneFrames.exact;
+    });
+    await page.evaluate(() => {
+      const w = window as unknown as Debug;
+      const view = w.drawpaneEngineView;
+      const probe: Probe = { calls: 0, filled: 0, first: undefined, held: undefined };
+      w.heldPinch = probe;
+      const draw = view.draw.bind(view);
+      view.draw = (...args) => {
+        probe.calls++;
+        const before = view.last.n;
+        const result = draw(...args);
+        if (!args[7] && args[1].zoom < 0.5 && view.last.n > before) {
+          if (probe.first) probe.filled += view.last.tiles.drawn;
+          else {
+            probe.first = view.pixels().then((pixels) => {
+              if (!pixels.ok) throw new Error(pixels.message);
+              return pixels.value;
+            });
+          }
+        }
+        return result;
+      };
+    });
+    const touch = await page.context().newCDPSession(page);
+    const fingers = (spread: number) => [
+      { id: 1, x: point.x - spread, y: point.y },
+      { id: 2, x: point.x + spread, y: point.y },
+    ];
+    await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: fingers(160) });
+    await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: fingers(40) });
+    await page.waitForFunction(() => !!(window as unknown as Debug).heldPinch.first);
+    const held = await page.evaluate(async () => {
+      const w = window as unknown as Debug;
+      const probe = w.heldPinch;
+      await probe.first;
+      let calls = probe.calls;
+      let quiet = 0;
+      const tick = () => new Promise<void>((done) => requestAnimationFrame(() => done()));
+      for (let i = 0; i < 160 && quiet < 12; i++) {
+        await tick();
+        quiet = probe.calls === calls ? quiet + 1 : 0;
+        calls = probe.calls;
+      }
+      const pixels = await w.drawpaneEngineView.pixels();
+      if (!pixels.ok) throw new Error(pixels.message);
+      probe.held = pixels.value;
+      const beforeRelease = w.drawpaneEngineView.last.n;
+      for (let i = 0; i < 12; i++) await tick();
+      return { beforeRelease, filled: probe.filled, quiet, extraCalls: probe.calls - calls };
+    });
+    await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await touch.detach();
+    await page.waitForFunction((before) => {
+      const w = window as unknown as Debug;
+      return w.drawpaneEngineView.last.n > before && w.drawpaneFrames.exact;
+    }, held.beforeRelease);
+    const error = await page.evaluate(async () => {
+      const w = window as unknown as Debug;
+      const { held, first } = w.heldPinch;
+      const initial = await first;
+      const settled = await w.drawpaneEngineView.pixels();
+      if (!settled.ok) throw new Error(settled.message);
+      const expected = settled.value;
+      if (initial?.length !== expected.length || held?.length !== expected.length) {
+        throw new Error("pinch readbacks had different sizes");
+      }
+      let before = 0;
+      let after = 0;
+      for (let i = 0; i < expected.length; i += 4) {
+        // The blue and orange stripes make missing or rough coverage visible in red.
+        const red = expected[i] ?? 0;
+        before += Number(Math.abs((initial[i] ?? 0) - red) > 24);
+        after += Number(Math.abs((held[i] ?? 0) - red) > 24);
+      }
+      return { before, after };
+    });
+    expect(error.before).toBeGreaterThan(0);
+    expect(error.after, JSON.stringify({ ...error, ...held })).toBeLessThan(error.before / 100);
+    expect(held.filled).toBeGreaterThan(0);
+    expect(held.quiet).toBe(12);
+    expect(held.extraCalls).toBe(0);
+  } finally {
+    await instance.stop();
+  }
+});
