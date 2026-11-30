@@ -423,7 +423,7 @@ impl Engine {
     /// every reader they reach, transitively (`Store::dirty`). A fresh list drops them all, and
     /// the last frame with them: it shows a page that's gone.
     fn invalidate_tiles(&mut self, changes: &[Dirty], full: bool, drag_parts: bool) {
-        self.invalidate_tiles_at(changes, full, drag_parts, None, false);
+        self.invalidate_tiles_at(changes, full, drag_parts, None, false, None);
     }
 
     /// `refine`: an image has another resolution now, not other content (a sharper level
@@ -436,6 +436,7 @@ impl Engine {
         drag_parts: bool,
         at: Option<&dyn Fn(f64) -> bool>,
         refine: bool,
+        precise: Option<&[Dirty]>,
     ) {
         // Another resolution of an image, or an image loaded where its placeholder was
         // (`Dirty::refine`), isn't a change: what was drawn before stands in (`TileCache::refine`).
@@ -452,6 +453,16 @@ impl Engine {
         } else {
             self.store.dirty(&strict, Affine::IDENTITY, 1.5)
         };
+        #[cfg(feature = "gpu-common")]
+        let repair = match precise {
+            Some(p) if !full => {
+                let p: Vec<Dirty> = p.iter().copied().filter(|d| !d.refine).collect();
+                self.store.dirty(&p, Affine::IDENTITY, 1.5)
+            }
+            _ => changed.clone(),
+        };
+        #[cfg(not(feature = "gpu-common"))]
+        let _ = precise;
         // A frame no slot can hold, drawn over several frames at rest, keeps no tiles to mark:
         // where the same picture got sharper at its scale (`Gpu::direct_slices_scale`), the tiles
         // it has drawn are drawn again (`TileCache::note_sharpened`, page units; never a hole).
@@ -525,6 +536,7 @@ impl Engine {
                 && at.is_none_or(|select| select(last.view.as_coeffs()[0]))
             {
                 g.tiles.note_changed(&changed);
+                g.tiles.note_repair(&repair);
                 g.image_refined |= !soft.is_empty();
             }
             if full
@@ -572,7 +584,14 @@ impl Engine {
             return Ok(applied);
         }
         self.generation += 1;
-        self.invalidate_tiles(&applied.changes, applied.full, applied.moved.is_none());
+        self.invalidate_tiles_at(
+            &applied.changes,
+            applied.full,
+            applied.moved.is_none(),
+            None,
+            false,
+            applied.precise.as_deref(),
+        );
         self.follow_drag(&applied);
         #[cfg(feature = "compute")]
         if let Some(gpu) = self.gpu.as_mut() {
@@ -680,7 +699,7 @@ impl Engine {
         let tile_at = |scale: f64| at(scale) || (wide_scale == Some(scale) && at(scale * 0.5));
         // A level of a size the image didn't have (or one dropped) is the same picture at another
         // resolution; one replaced at a size it had may be other content.
-        self.invalidate_tiles_at(&users, false, true, Some(&tile_at), replaced.is_none());
+        self.invalidate_tiles_at(&users, false, true, Some(&tile_at), replaced.is_none(), None);
     }
 
     /// The scales at which a view draws or keeps anything (tiles' levels, the frame shown), when

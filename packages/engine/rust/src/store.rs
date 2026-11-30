@@ -223,6 +223,10 @@ pub struct Applied {
     pub structural: bool,
     /// The records it changed (set, moved, removed), before any structure changed.
     pub touched: Vec<u32>,
+    /// `changes` before a page-wide entry replaced the records' own (a root flush that moved
+    /// can round overlapping draws elsewhere differently): where pixels change beyond that
+    /// rounding, which stays within the level a tile may differ from its whole frame by.
+    pub precise: Option<Vec<Dirty>>,
 }
 
 pub struct Store {
@@ -485,6 +489,7 @@ impl Store {
                 noop: false,
                 structural: true,
                 touched: Vec::new(),
+                precise: None,
             });
         }
         for PassAncestor {
@@ -541,6 +546,7 @@ impl Store {
             }
         }
         let mut changes = self.changes(std::mem::take(&mut txn.before), &txn.touched, &refined);
+        let mut precise = None;
         if let Some(PageScope {
             before_rect,
             replay: true,
@@ -555,6 +561,7 @@ impl Store {
             if let Some(rect) = page_rect {
                 // This entry also reaches every reader over it. Covered record changes would
                 // only add redundant rectangles to the same invalidation sweep.
+                precise = Some(changes.clone());
                 changes.retain(|d| rect.union(d.rect) != rect);
                 changes.push(Dirty {
                     rect,
@@ -580,6 +587,7 @@ impl Store {
             noop: !changed,
             structural: self.structure != before_structure,
             touched,
+            precise,
         })
     }
 
@@ -631,6 +639,7 @@ impl Store {
             noop: false,
             structural: true,
             touched: Vec::new(),
+            precise: None,
         })
     }
 

@@ -8903,13 +8903,24 @@ impl Gpu {
             return None;
         }
         let (t0, submits0) = (now(), self.submits);
-        let changed = self.tiles.changed().iter().map(|r| view.transform_rect_bbox(*r)).reduce(|a, b| a.union(b));
+        let changed = self
+            .tiles
+            .repair()
+            .iter()
+            .map(|r| view.transform_rect_bbox(*r))
+            .reduce(|a, b| a.union(b));
         if changed.is_none() && shown.0 != generation {
             return None;
         }
-        let damage = changed.map_or(IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, |r| {
-            IRect::around(r.inflate(2.0, 2.0)).clamp(size.0 as i32, size.1 as i32)
-        });
+        let damage = changed.map_or(
+            IRect {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+            },
+            |r| IRect::around(r.inflate(2.0, 2.0)).clamp(size.0 as i32, size.1 as i32),
+        );
         if damage.is_empty() {
             // Nothing changed in view: the frame shown is this state's.
             let stats = DrawStats {
@@ -9013,7 +9024,12 @@ impl Gpu {
             }
         };
         let (dw, dh) = damage.size();
-        let copy = (false, dst, (sx as u32, sy as u32), (damage.x0 as u32, damage.y0 as u32, dw, dh));
+        let copy = (
+            false,
+            dst,
+            (sx as u32, sy as u32),
+            (damage.x0 as u32, damage.y0 as u32, dw, dh),
+        );
         let active = match self.finish_scratch_to_frame(Some(copy), 3, None) {
             Ok(active) => active,
             Err(e) => return Some(Err(e)),

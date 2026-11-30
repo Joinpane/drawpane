@@ -344,6 +344,9 @@ pub struct TileCache {
     /// goes back); if a stand-in was shown since (`base_kept`), it's laid round them (`holes`).
     /// A frame drawn forgets them (`frame_drawn`): no stale tile is ever laid in one.
     changed: Vec<Rect>,
+    /// `changed` without page-wide entries that only round differently (`Applied::precise`):
+    /// what a drag repairs on the frame shown (`Gpu::repair_drag`).
+    repair: Vec<Rect>,
     /// Where the same picture got sharper (page units) since the last frame was drawn: another
     /// resolution of an image, or an image loaded where its placeholder was (`note_sharpened`).
     /// Not a change, so never a hole (tiles drawn before are `TileEntry::refine` and stand in),
@@ -511,6 +514,7 @@ impl TileCache {
             bake_overview: false,
             refine_overview: false,
             changed: Vec::new(),
+            repair: Vec::new(),
             sharpened: Vec::new(),
             overview_lost: 0,
             overview_refused: false,
@@ -1241,6 +1245,7 @@ impl TileCache {
     /// Not for a stand-in that keeps the frame it was warped from.
     pub fn frame_drawn(&mut self) {
         self.changed.clear();
+        self.repair.clear();
         self.sharpened.clear();
     }
 
@@ -1248,6 +1253,15 @@ impl TileCache {
     /// drawn over several frames, which draws its tiles there again (`sharpened_on`).
     pub fn note_sharpened(&mut self, page: &[Rect]) {
         note(&mut self.sharpened, page);
+    }
+
+    /// What a drag repair redraws since the last frame was drawn, in page units.
+    pub fn note_repair(&mut self, page: &[Rect]) {
+        note(&mut self.repair, page);
+    }
+
+    pub fn repair(&self) -> &[Rect] {
+        &self.repair
     }
 
     /// What changed since the last frame was drawn (`note_changed`), in page units.

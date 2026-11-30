@@ -1048,35 +1048,39 @@ function glassCardPage(): { list: number[]; card: WireRecord; under: WireRecord 
     { op: "fill", path: 0, evenOdd: false, paint: { kind: "solid", color } },
   ];
   let id = 1;
-  list.set(id++, ROOT, record(0, 0, 320, 240, fill([0.92, 0.9, 0.96, 1])));
-  for (let i = 0; i < 16; i++) {
+  list.set(id++, ROOT, record(0, 0, 480, 320, fill([0.92, 0.9, 0.96, 1])));
+  for (let i = 0; i < 24; i++) {
     const color: [number, number, number, number] =
       i % 3 === 0 ? [1, 0.2, 0.2, 1] : i % 3 === 1 ? [0.2, 0.6, 1, 1] : [0.1, 0.7, 0.2, 1];
-    list.set(id++, ROOT, record(i * 20, 0, 8, 240, fill(color)));
-    list.set(id++, ROOT, record(0, i * 16, 320, 4, fill([0.1, 0.1, 0.2, 0.5])));
+    list.set(id++, ROOT, record(i * 20, 0, 8, 320, fill(color)));
+    list.set(id++, ROOT, record(0, i * 14, 480, 4, fill([0.1, 0.1, 0.2, 0.5])));
   }
   const under = record(70, 90, 60, 40, fill([0.95, 0.75, 0.1, 1]));
   list.set(100, ROOT, under);
-  const card = record(60, 50, 120, 90, [
-    { op: "backgroundBlur", paths: [0], evenOdd: false, radius: 10 },
-    {
-      op: "glass",
-      paths: [0],
-      evenOdd: false,
-      kind: GLASS_KIND.box,
-      inradius: 18,
-      angle: -45,
-      intensity: 40,
-      refraction: 40,
-      depth: 8,
-      dispersion: 10,
-      frost: 2,
-      splay: 0,
-      boxRadii: [18, 18, 18, 18],
-      boxSmoothing: [0, 0, 0, 0],
-    },
-  ]);
+  const glass = (x: number, y: number, w: number, h: number) =>
+    record(x, y, w, h, [
+      { op: "backgroundBlur", paths: [0], evenOdd: false, radius: 10 },
+      {
+        op: "glass",
+        paths: [0],
+        evenOdd: false,
+        kind: GLASS_KIND.box,
+        inradius: 18,
+        angle: -45,
+        intensity: 40,
+        refraction: 40,
+        depth: 8,
+        dispersion: 10,
+        frost: 2,
+        splay: 0,
+        boxRadii: [18, 18, 18, 18],
+        boxSmoothing: [0, 0, 0, 0],
+      },
+    ]);
+  const card = glass(60, 50, 120, 90);
   list.set(101, ROOT, card);
+  // A second glass card the drag never reaches: a repair's crop leaves it out.
+  list.set(102, ROOT, glass(380, 230, 80, 70));
   return { list: [...list.finish()], card, under };
 }
 
@@ -1093,6 +1097,7 @@ async function dragReplay(
   list: number[],
   id: number,
   moves: [number, number][],
+  dpr = 1,
 ) {
   const patches = moves.map(([x, y], k) => {
     const patch = new ListWriter(k + 1, k + 2);
@@ -1102,7 +1107,7 @@ async function dragReplay(
   await openEngine(page, build);
   const expectedBackend = build === "webgl" ? "webgl2" : "webgpu";
   return page.evaluate(
-    async ({ list, patches, expectedBackend }) => {
+    async ({ list, patches, expectedBackend, dpr }) => {
       const name = "/engine.js";
       const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
       await glue.default({ module_or_path: "/engine_bg.wasm" });
@@ -1130,13 +1135,25 @@ async function dragReplay(
       type Engine = Awaited<ReturnType<typeof makeEngine>>;
       const bg = new Float32Array([1, 1, 1, 1]);
       const draw = async (engine: Engine, moving: boolean, budget: number) => {
-        const out = engine.renderGpu?.(320, 240, 1, 0, 0, 1, bg, moving, budget, true);
+        const out = engine.renderGpu?.(
+          480 * dpr,
+          320 * dpr,
+          1,
+          0,
+          0,
+          dpr,
+          bg,
+          moving,
+          budget,
+          true,
+        );
         if (!out) throw new Error("no GPU renderer");
         const stats = {
           exact: out.exact,
           plan: out.plan,
           coarse: out.coarse,
           pending: out.pending,
+          glassOps: out.glass_ops,
         };
         requireOk(out);
         await engine.gpuFinished?.();
@@ -1189,7 +1206,7 @@ async function dragReplay(
         replay.free();
       }
     },
-    { list, patches, expectedBackend },
+    { list, patches, expectedBackend, dpr },
   );
 }
 
@@ -1809,9 +1826,10 @@ for (const build of ["browser", "webgl"] as const) {
       expect(reference).toMatchObject({ exact: true, differingBytes: 0 });
     });
 
-    for (const [what, id, at] of [
-      ["a glass card", 101, [60, 50]],
-      ["the layer under a glass card", 100, [70, 90]],
+    for (const [what, id, at, dpr] of [
+      ["a glass card", 101, [60, 50], 1],
+      ["a glass card at 2x", 101, [60, 50], 2],
+      ["the layer under a glass card", 100, [70, 90], 1],
     ] as const) {
       test(`dragging ${what} shows settled glass in every frame and settles without a correction`, async ({
         page,
@@ -1819,10 +1837,11 @@ for (const build of ["browser", "webgl"] as const) {
         const { list } = glassCardPage();
         const moves: [number, number][] = [];
         for (let k = 1; k <= 8; k++) moves.push([at[0] + 7 * k, at[1] + 3 * k]);
-        const { frames, release } = await dragReplay(page, build, list, id, moves);
+        const { frames, release } = await dragReplay(page, build, list, id, moves, dpr);
         const details = JSON.stringify({ frames, release });
         for (const frame of frames) {
-          expect(frame, details).toMatchObject({ exact: true, coarse: 0, pending: 0 });
+          // Only the moved card's glass is drawn again: the far card stays out of the crop.
+          expect(frame, details).toMatchObject({ exact: true, coarse: 0, pending: 0, glassOps: 1 });
           expect(frame.error, details).toBeLessThanOrEqual(2);
         }
         expect(release.exact, details).toBe(true);
