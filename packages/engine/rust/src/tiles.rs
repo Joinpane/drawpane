@@ -1880,7 +1880,8 @@ impl TileCache {
 
     /// Composites current stand-ins below the retained frame. Full-effect tiles sit above
     /// ordinary stand-ins, with higher source resolution first when selecting either.
-    /// A gap in full-effect coverage may take one budgeted tile job.
+    /// The gaps in full-effect coverage (every fragment, in scan order) may take budgeted
+    /// tile jobs.
     pub fn retained_camera_cover(
         &mut self,
         view: Affine,
@@ -1888,10 +1889,10 @@ impl TileCache {
         base: Rect,
         backed_slots: usize,
         overview_backed: bool,
-    ) -> (Vec<Scaled>, Option<Rect>) {
+    ) -> (Vec<Scaled>, Vec<Rect>) {
         let mut missing = rect_minus(paint, &[base]);
         if missing.is_empty() {
-            return (Vec::new(), None);
+            return (Vec::new(), Vec::new());
         }
         let to_page = view.inverse();
         let scale = view.as_coeffs()[0];
@@ -1975,7 +1976,7 @@ impl TileCache {
                     missing = missing.into_iter().flat_map(|r| rect_minus(r, &[quad.dst])).collect();
                     if missing.is_empty() {
                         exact.reverse();
-                        return (exact, None);
+                        return (exact, Vec::new());
                     }
                 } else {
                     coarse.push((key, quad));
@@ -1983,7 +1984,9 @@ impl TileCache {
             }
         }
         let mut under = Vec::with_capacity(coarse.len() + exact.len());
-        let gap = missing.first().copied();
+        // The jobs below work on the coverage as the exact tiles left it: a coarse
+        // stand-in over a gap does not close the gap, it only fills the picture meanwhile.
+        let gaps = missing.clone();
         for (key, quad) in coarse {
             if missing.iter().any(|r| overlaps(*r, quad.dst)) {
                 self.pin_retained_tile(&key);
@@ -1996,7 +1999,7 @@ impl TileCache {
         }
         under.reverse();
         under.extend(exact.into_iter().rev());
-        (under, gap)
+        (under, gaps)
     }
 
     fn pin_retained_tile(&mut self, key: &TileKey) {
@@ -2009,17 +2012,27 @@ impl TileCache {
     /// A lower-resolution tile for newly exposed content. The normal slot eviction policy
     /// can reclaim a tile outside the presented coverage.
     pub fn retained_camera_job(&mut self, view: Affine, gap: Rect, source_scale: f64) -> Option<Job> {
-        let scale = view.as_coeffs()[0];
-        let level = Level::ladder((source_scale / 2.0).clamp(scale / 2.0, scale * 2.0));
-        let p = (level.grid() * view.inverse()) * gap.center();
-        let (i, j) = (
-            (p.x / f64::from(self.tile)).floor(),
-            (p.y / f64::from(self.tile)).floor(),
-        );
-        let limit = f64::from(i32::MAX / 2);
-        if !(i.abs() < limit && j.abs() < limit) {
+        self.retained_camera_job_among(view, &[gap], source_scale, &HashSet::new(), &HashSet::new())
+    }
+
+    /// The first tile, in gap then grid order, that drawing could still improve: every
+    /// gap fragment is walked, and tiles the caller already refused (`refused` for this
+    /// camera, `halo_refused` for this generation), tiles drawn at full detail since
+    /// (repeating them cannot improve them), and tiles no slot can hold are skipped,
+    /// so one refused tile never starves the fragments behind it.
+    pub fn retained_camera_job_among(
+        &mut self,
+        view: Affine,
+        gaps: &[Rect],
+        source_scale: f64,
+        refused: &HashSet<TileKey>,
+        halo_refused: &HashSet<TileKey>,
+    ) -> Option<Job> {
+        if gaps.is_empty() {
             return None;
         }
+        let scale = view.as_coeffs()[0];
+        let level = Level::ladder((source_scale / 2.0).clamp(scale / 2.0, scale * 2.0));
         if self.levels.len() >= LEVELS
             && !self
                 .levels
@@ -2029,23 +2042,44 @@ impl TileCache {
             return None;
         }
         let id = self.level_id(level, true);
-        let (i, j) = (i as i32, j as i32);
-        let key = TileKey { level: id, i, j };
-        if self
-            .tiles
-            .get(&key)
-            .is_some_and(|e| e.current() && e.exact && !e.reduced)
-        {
-            return None;
+        let t = f64::from(self.tile);
+        let limit = f64::from(i32::MAX / 2);
+        let to_grid = level.grid() * view.inverse();
+        // No slot can be reclaimed for a tile that isn't drawn yet: checked once, since
+        // picking a job here draws nothing.
+        let no_slot = self.free.is_empty() && self.slots as usize >= self.max_slots && self.victim().is_none();
+        for gap in gaps {
+            let bbox = to_grid.transform_rect_bbox(*gap);
+            let (i0, i1) = ((bbox.x0 / t).floor(), (bbox.x1 / t).ceil() - 1.0);
+            let (j0, j1) = ((bbox.y0 / t).floor(), (bbox.y1 / t).ceil() - 1.0);
+            if !(i0.abs() < limit && i1.abs() < limit && j0.abs() < limit && j1.abs() < limit) {
+                continue;
+            }
+            for j in j0 as i32..=j1 as i32 {
+                for i in i0 as i32..=i1 as i32 {
+                    let key = TileKey { level: id, i, j };
+                    if refused.contains(&key) || halo_refused.contains(&key) {
+                        continue;
+                    }
+                    let blocked = match self.tiles.get(&key) {
+                        // A full, current tile can be inexact, but repeating it cannot improve it.
+                        Some(tile) => tile.current(),
+                        None => no_slot,
+                    };
+                    if !blocked {
+                        return Some(Job {
+                            key,
+                            view: level.tile_view(i, j, self.tile),
+                            detail: false,
+                            must: true,
+                            direct: false,
+                            rough: false,
+                        });
+                    }
+                }
+            }
         }
-        Some(Job {
-            key,
-            view: level.tile_view(i, j, self.tile),
-            detail: false,
-            must: true,
-            direct: false,
-            rough: false,
-        })
+        None
     }
 
     /// What the frame planned shows, after its jobs were drawn (or some of them). Its `direct`
@@ -2360,10 +2394,10 @@ mod tests {
         let covers = |cache: &mut TileCache, backed| cache.retained_camera_cover(view, viewport, base, backed, false);
 
         cache.drawn(key, slot, false, false, false);
-        let (under, gap) = covers(&mut cache, 8);
+        let (under, gaps) = covers(&mut cache, 8);
         assert_eq!(under.len(), 1);
         assert!(
-            gap.is_some(),
+            !gaps.is_empty(),
             "a coarse tile can fill a gap while the full-effect tile prepares"
         );
         cache.drawn(key, slot, true, true, false);
@@ -2371,8 +2405,8 @@ mod tests {
             covers(&mut cache, slot as usize).0.is_empty(),
             "slot must have a GPU texture"
         );
-        let (under, gap) = covers(&mut cache, 8);
-        assert!(gap.is_none());
+        let (under, gaps) = covers(&mut cache, 8);
+        assert!(gaps.is_empty());
         assert_eq!(under.len(), 1);
         assert_eq!(under[0].dst, Rect::new(16.0, 0.0, 64.0, 48.0));
 
@@ -2395,7 +2429,7 @@ mod tests {
             cache.drawn(key, slot, true, true, false);
         }
         let view = cam(1.0, 0.0, 0.0);
-        let (under, gap) = cache.retained_camera_cover(view, Rect::new(0.0, 0.0, 192.0, 96.0), Rect::ZERO, 8, false);
+        let (under, gaps) = cache.retained_camera_cover(view, Rect::new(0.0, 0.0, 192.0, 96.0), Rect::ZERO, 8, false);
         assert_eq!(
             under.len(),
             2,
@@ -2403,7 +2437,7 @@ mod tests {
         );
         assert_eq!(under[0].dst, Rect::new(0.0, 0.0, 48.0, 48.0));
         assert_eq!(under[1].dst, Rect::new(0.0, 0.0, 12.0, 12.0));
-        assert!(gap.is_some());
+        assert!(!gaps.is_empty());
     }
 
     #[test]
@@ -2419,9 +2453,9 @@ mod tests {
             }
         }
         let paint = Rect::new(0.0, 0.0, 192.0, 96.0);
-        let (under, gap) = cache.retained_camera_cover(Affine::IDENTITY, paint, Rect::ZERO, 128, false);
+        let (under, gaps) = cache.retained_camera_cover(Affine::IDENTITY, paint, Rect::ZERO, 128, false);
         assert_eq!(under.len(), 128);
-        assert!(gap.is_none());
+        assert!(gaps.is_empty());
     }
 
     #[test]
@@ -2438,12 +2472,69 @@ mod tests {
         let offscreen_slot = cache.get(&offscreen).unwrap().slot;
         cache.begin([0.0; 4], 0);
         let view = cam(1.0, 0.0, 0.0);
-        let (under, gap) = cache.retained_camera_cover(view, Rect::new(0.0, 0.0, 96.0, 48.0), Rect::ZERO, 2, false);
+        let (under, gaps) = cache.retained_camera_cover(view, Rect::new(0.0, 0.0, 96.0, 48.0), Rect::ZERO, 2, false);
         assert_eq!(under.len(), 1);
-        let job = cache.retained_camera_job(view, gap.unwrap(), 1.0).unwrap();
+        let gap = gaps[0];
+        let job = cache.retained_camera_job(view, gap, 1.0).unwrap();
         assert_eq!(cache.slot_for(job.key), Some(offscreen_slot));
         assert!(cache.get(&visible).is_some());
         assert!(cache.get(&offscreen).is_none());
+        cache.drawn(job.key, offscreen_slot, false, true, true);
+        assert!(
+            cache.retained_camera_job(view, gap, 1.0).is_none(),
+            "a full, reduced tile cannot improve by drawing it again"
+        );
+        let next_gap = Rect::new(96.0, 0.0, 144.0, 48.0);
+        assert!(
+            cache.retained_camera_job(view, next_gap, 1.0).is_none(),
+            "the full cache has no slot that can be reclaimed without losing coverage"
+        );
+    }
+
+    #[test]
+    fn a_blocked_retained_tile_does_not_starve_the_gaps_behind_it() {
+        // The cache-level shape of probe H8: the first gap's only tile is already
+        // drawn at full detail (inexact, so drawing it again cannot improve it),
+        // which used to end the search for every other gap.
+        let mut cache = TileCache::new(48, 8);
+        cache.begin([0.0; 4], 0);
+        let view = cam(1.0, 0.0, 0.0);
+        // At the half-scale job level each tile spans 96 screen pixels, so each of
+        // these gaps takes one tile, and the wide third gap takes two.
+        let first = Rect::new(0.0, 0.0, 96.0, 48.0);
+        let far = Rect::new(192.0, 0.0, 384.0, 48.0);
+        let job = cache.retained_camera_job(view, first, 1.0).unwrap();
+        assert_eq!((job.key.i, job.key.j), (0, 0));
+        let slot = cache.slot_for(job.key).unwrap();
+        cache.drawn(job.key, slot, false, true, false);
+        assert!(
+            cache.retained_camera_job(view, first, 1.0).is_none(),
+            "the first gap alone offers nothing drawable"
+        );
+        let next = cache
+            .retained_camera_job_among(view, &[first, far], 1.0, &HashSet::new(), &HashSet::new())
+            .expect("the far gap must still offer a job");
+        assert_eq!((next.key.i, next.key.j), (2, 0), "the far gap's first tile");
+        // A tile the caller refused for this camera is skipped for its neighbour.
+        let refused = HashSet::from([next.key]);
+        let neighbour = cache
+            .retained_camera_job_among(view, &[first, far], 1.0, &refused, &HashSet::new())
+            .expect("the refused tile's neighbour must still offer a job");
+        assert_eq!((neighbour.key.i, neighbour.key.j), (3, 0));
+        // A tile refused for its reader halo is skipped the same way, whichever of
+        // the caller's two sets holds it.
+        let halo_refused = HashSet::from([next.key]);
+        let neighbour = cache
+            .retained_camera_job_among(view, &[first, far], 1.0, &HashSet::new(), &halo_refused)
+            .expect("the halo-refused tile's neighbour must still offer a job");
+        assert_eq!((neighbour.key.i, neighbour.key.j), (3, 0));
+        let refused = HashSet::from([next.key, neighbour.key]);
+        assert!(
+            cache
+                .retained_camera_job_among(view, &[first, far], 1.0, &refused, &HashSet::new())
+                .is_none(),
+            "once every tile is blocked or refused, nothing is left to improve"
+        );
     }
 
     #[test]
