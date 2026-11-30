@@ -1,7 +1,7 @@
 /**
  * The engine's tiles on the GPU (decision 0040, phase 2), driven through the browser glue alone:
  * frames the native tests can't reach, because the GPU's tile loop spends a time budget where
- * the CPU's counts jobs. Each case failed before its fix.
+ * the CPU's counts jobs. Covers renderer regressions and presentation under memory limits.
  *
  * The page is served from an origin this spec answers itself (no server behind it), so it runs
  * beside the editor's suites on any port. It needs the browser build of the engine
@@ -52,12 +52,14 @@ type Frame = {
   editorViewport?: boolean;
   /** Applied before the frame. */
   patch?: number[];
-  /** Idle tile slice (`renderGpuAhead`) run before the frame. */
+  /** Idle tile slices (`renderGpuAhead`) run before the frame. */
   aheadBudget?: number;
+  aheadSlices?: number;
   repeatUntilExact?: number;
   repeat?: number;
   comparePrevious?: boolean;
   freshReference?: boolean;
+  cardRegions?: [left: number, top: number, width: number, height: number][];
 };
 
 /** A square of `size` page units filled with `color`, as a fresh list or a patch on `base`. */
@@ -858,11 +860,12 @@ async function sample(
   frames: Frame[],
   tileBytes?: number,
   build: GpuBuild = "browser",
+  background = [0, 0, 0, 0],
 ) {
   await openEngine(page, build);
   const expectedBackend = build === "webgl" ? "webgl2" : "webgpu";
   return page.evaluate(
-    async ({ list, frames, tileBytes, expectedBackend }) => {
+    async ({ list, frames, tileBytes, expectedBackend, background }) => {
       const name = "/engine.js";
       const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
       await glue.default({ module_or_path: "/engine_bg.wasm" });
@@ -894,6 +897,7 @@ async function sample(
         }
       };
       let engine = await makeEngine();
+      const bg = new Float32Array(background);
       let previousPixels: Uint8Array | undefined;
       try {
         const sampled = [];
@@ -906,9 +910,12 @@ async function sample(
           if (frame.patch) requireOk(engine.apply(new Uint8Array(frame.patch)));
           let aheadDrawn = 0;
           if (frame.aheadBudget !== undefined && engine.renderGpuAhead) {
-            const ahead = engine.renderGpuAhead(new Float32Array(4), frame.aheadBudget);
-            aheadDrawn = ahead.tiles_drawn;
-            requireOk(ahead);
+            for (let i = 0; i < (frame.aheadSlices ?? 1); i++) {
+              const ahead = engine.renderGpuAhead(bg, frame.aheadBudget);
+              aheadDrawn += ahead.tiles_drawn;
+              requireOk(ahead);
+              if (frame.aheadSlices) await engine.gpuFinished?.();
+            }
           }
           const [width, height] = frame.size;
           let sawPause = false;
@@ -930,7 +937,7 @@ async function sample(
               width,
               height,
               ...frame.camera,
-              new Float32Array(4),
+              bg,
               frame.moving,
               frame.budget,
               frame.editorViewport,
@@ -970,6 +977,22 @@ async function sample(
                 Math.abs(pixels.length - reference.length),
               )
             : null;
+          const cardErrors =
+            reference &&
+            frame.cardRegions?.map(([left, top, w, h]) => {
+              let error = 0;
+              for (let y = top; y < top + h; y++) {
+                for (let x = left; x < left + w; x++) {
+                  const at = (y * width + x) * 4;
+                  error += Math.max(
+                    Math.abs((pixels[at] ?? 0) - (reference[at] ?? 0)),
+                    Math.abs((pixels[at + 1] ?? 0) - (reference[at + 1] ?? 0)),
+                    Math.abs((pixels[at + 2] ?? 0) - (reference[at + 2] ?? 0)),
+                  );
+                }
+              }
+              return error / (w * h);
+            });
           previousPixels = pixels;
           const at = (frame.pixel[1] * width + frame.pixel[0]) * 4;
           sampled.push({
@@ -981,6 +1004,7 @@ async function sample(
             attempts,
             maxMs: Math.round(maxMs * 10) / 10,
             differingBytes,
+            cardErrors,
             bytes: pixels.length,
             pixel: [...pixels.subarray(at, at + 4)],
           });
@@ -993,8 +1017,63 @@ async function sample(
         } catch {}
       }
     },
-    { list, frames, tileBytes, expectedBackend },
+    { list, frames, tileBytes, expectedBackend, background },
   );
+}
+
+/** A patterned backdrop with glass cards extending beyond the initial camera. */
+function stripedGlassPage(): number[] {
+  const list = new ListWriter(0xffffffff, 1);
+  list.reset();
+  let id = 1;
+  const rect = (x: number, y: number, w: number, h: number, ops: WireRecord["ops"]) => {
+    list.set(id++, ROOT, {
+      flags: 0,
+      transform: [1, 0, 0, 1, x, y],
+      opacity: 1,
+      width: w,
+      height: h,
+      coarseBelow: 0,
+      reach: 0,
+      unsupported: 0,
+      paths: [{ kind: "rect", w, h, radii: [0, 0, 0, 0], smoothing: 0 }],
+      ops,
+      coarse: [],
+    });
+  };
+  const fill = (color: [number, number, number, number]): WireRecord["ops"] => [
+    { op: "fill", path: 0, evenOdd: false, paint: { kind: "solid", color } },
+  ];
+  rect(0, 0, 4000, 2000, fill([0.9, 0.9, 0.95, 1]));
+  for (let i = 0; i < 100; i++) {
+    const color: [number, number, number, number] =
+      i % 3 === 0 ? [1, 0.2, 0.2, 1] : i % 3 === 1 ? [0.2, 0.6, 1, 1] : [0.1, 0.7, 0.2, 1];
+    rect(i * 40, 0, 20, 2000, fill(color));
+  }
+  for (let x = 100; x < 4000; x += 600) {
+    for (let y = 60; y < 2000; y += 400) {
+      rect(x, y, 140, 100, [
+        { op: "backgroundBlur", paths: [0], evenOdd: false, radius: 12 },
+        {
+          op: "glass",
+          paths: [0],
+          evenOdd: false,
+          kind: GLASS_KIND.box,
+          inradius: 24,
+          angle: -45,
+          intensity: 40,
+          refraction: 40,
+          depth: 8,
+          dispersion: 10,
+          frost: 2,
+          splay: 0,
+          boxRadii: [0, 0, 0, 0],
+          boxSmoothing: [0, 0, 0, 0],
+        },
+      ]);
+    }
+  }
+  return [...list.finish()];
 }
 
 for (const build of ["browser", "webgl"] as const) {
@@ -1059,21 +1138,18 @@ for (const build of ["browser", "webgl"] as const) {
           { ...target, budget: 8, moving: true, repeat: 12 },
           {
             ...target,
-            camera: [1, 52 - cardX, 0, 1],
             budget: -1,
             moving: false,
             comparePrevious: true,
           },
           {
             ...target,
-            camera: [1, 52 - cardX, 0, 1],
             budget: 8,
             moving: false,
             repeatUntilExact: 30,
           },
           {
             ...target,
-            camera: [1, 52 - cardX, 0, 1],
             budget: 0,
             moving: false,
             freshReference: true,
@@ -1113,7 +1189,101 @@ for (const build of ["browser", "webgl"] as const) {
       expect(reference.differingBytes).toBe(0);
     });
 
-    test("budgeted camera motion presents beyond the retained view under cache pressure", async ({
+    test("a still camera jump does not repeat a retained pan frame", async ({ page }) => {
+      const rest: Frame = {
+        camera: [1, 0, 0, 1],
+        size: [512, 320],
+        pixel: [100, 100],
+        moving: false,
+        budget: 0,
+        editorViewport: true,
+      };
+      const jump: Frame = { ...rest, camera: [1, -2400, -600, 1] };
+      const [anchor, pan, first, settled, reference] = await sample(
+        page,
+        stripedGlassPage(),
+        [
+          rest,
+          { ...rest, camera: [1, -120, 0, 1], moving: true, budget: -1 },
+          { ...jump, budget: -1, comparePrevious: true },
+          jump,
+          { ...jump, freshReference: true },
+        ],
+        undefined,
+        build,
+        [1, 1, 1, 1],
+      );
+      expect(anchor?.exact).toBe(true);
+      expect(pan).toMatchObject({ exact: false, presented: true, plan: 1 });
+      expect(first).toMatchObject({ exact: false, presented: true });
+      expect(first?.differingBytes).toBeGreaterThan(0);
+      expect(settled?.exact).toBe(true);
+      expect(reference).toMatchObject({ exact: true, differingBytes: 0 });
+    });
+
+    test("zooming out keeps exposed glass after visiting a finer tile level", async ({ page }) => {
+      test.setTimeout(120_000);
+      const cameraAt = (scale: number): Frame["camera"] => [
+        scale,
+        512 - 900 * scale,
+        320 - 500 * scale,
+        1,
+      ];
+      const rest: Frame = {
+        camera: cameraAt(1),
+        size: [1024, 640],
+        pixel: [100, 100],
+        moving: false,
+        budget: 8,
+        editorViewport: true,
+      };
+      const settle = { ...rest, repeatUntilExact: 60 };
+      const motion: Frame[] = Array.from({ length: 9 }, (_, i) => ({
+        ...rest,
+        camera: cameraAt(1 - (i + 1) * 0.05),
+        moving: true,
+        // Keep the test on the warmed cache, independent of cold-tile timing.
+        budget: -1,
+      }));
+      const zoomed = { ...rest, camera: cameraAt(0.55) };
+      const cardRegions: NonNullable<Frame["cardRegions"]> = [];
+      for (const x of [100, 700, 1300]) {
+        for (const y of [60, 460, 860]) {
+          cardRegions.push([
+            Math.round(x * 0.55 + zoomed.camera[1]) + 8,
+            Math.round(y * 0.55 + zoomed.camera[2]) + 8,
+            61,
+            39,
+          ]);
+        }
+      }
+      const results = await sample(
+        page,
+        stripedGlassPage(),
+        [
+          { ...settle, camera: cameraAt(2) },
+          settle,
+          { ...settle, aheadBudget: 16, aheadSlices: 40 },
+          ...motion,
+          { ...zoomed, budget: 0, freshReference: true, cardRegions },
+        ],
+        undefined,
+        build,
+        [1, 1, 1, 1],
+      );
+      const reference = results.at(-1);
+      expect(results[0]?.exact).toBe(true);
+      expect(results[1]?.exact).toBe(true);
+      expect(results[2]?.aheadDrawn).toBeGreaterThan(0);
+      expect(results.at(-2)).toMatchObject({ exact: false, presented: true, plan: 1 });
+      expect(reference?.exact).toBe(true);
+      expect(reference?.cardErrors).toHaveLength(9);
+      for (const error of reference?.cardErrors ?? []) {
+        expect(error, `card RGB errors: ${reference?.cardErrors?.join(", ")}`).toBeLessThan(12);
+      }
+    });
+
+    test("presentation guard: camera motion under cache pressure", async ({
       page,
       browserName,
     }) => {

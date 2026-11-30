@@ -3385,9 +3385,7 @@ for (const build of ["browser", "webgl"] as const) {
       }
     });
 
-    test("budgeted camera motion still presents when exposure hits a limit (F4)", async ({
-      page,
-    }) => {
+    test("presentation guard: camera exposure hits the verb limit", async ({ page }) => {
       test.setTimeout(120_000);
       await openEngine(page, build);
       // A sparse blue square at the page origin and, 2,000 units to the right, 150 small squares

@@ -1857,7 +1857,7 @@ pub struct Gpu {
     /// When the camera last moved or changed (`note_input`), and the view and size it changed to.
     last_input_ms: f64,
     input_view: Option<([u64; 6], (u32, u32))>,
-    /// The refinement target while the screen uses the retained exact source in `cur`.
+    /// The camera and size of the retained-source composite on screen.
     retained_camera_view: Option<Last>,
     overview_page: Option<OverviewPage>,
     /// Tile cooperatively paused mid-walk so no single frame stalls past its CPU budget.
@@ -6137,7 +6137,7 @@ impl Gpu {
             return shown;
         }
         if self.shown == Some((inputs.generation, inputs.bg_bits, true))
-            && let Some(frame) = self.retained_camera_frame(size)
+            && let Some(frame) = self.retained_camera_frame(view, size)
         {
             let stats = DrawStats {
                 standin: true,
@@ -6146,7 +6146,7 @@ impl Gpu {
                 in_progress: true,
                 ..DrawStats::default()
             };
-            return self.repeat_retained_camera(frame, Last { view, size }, stats, t0, submits0);
+            return self.repeat_retained_camera(frame, stats, t0, submits0);
         }
         let mut stats = self.present_motion_standin(view, background, size.0, size.1, t0, submits0, false, None)?;
         stats.pending = stats.pending.max(1);
@@ -8942,24 +8942,14 @@ impl Gpu {
             .retained_camera_cover(view, paint, base, backed_slots, self.overview_page.is_some())
     }
 
-    fn retained_camera_frame(&self, size: (u32, u32)) -> Option<usize> {
-        let target = self.retained_camera_view?;
-        self.screen.standin.filter(|_| target.size == size)
+    fn retained_camera_frame(&self, view: Affine, size: (u32, u32)) -> Option<usize> {
+        let last = self.retained_camera_view?;
+        self.screen.standin.filter(|_| last.view == view && last.size == size)
     }
 
-    fn repeat_retained_camera(
-        &mut self,
-        frame: usize,
-        target: Last,
-        stats: DrawStats,
-        t0: f64,
-        submits0: u32,
-    ) -> Result<DrawStats> {
+    fn repeat_retained_camera(&mut self, frame: usize, stats: DrawStats, t0: f64, submits0: u32) -> Result<DrawStats> {
         let result = self.finish_frame(frame, stats, t0, submits0, None)?;
         self.screen.standin = Some(frame);
-        if result.presented {
-            self.retained_camera_view = Some(target);
-        }
         Ok(result)
     }
 
@@ -9896,21 +9886,20 @@ impl Gpu {
             } else {
                 1
             };
-            // Keep the retained presentation until the target has exact coverage. It can
-            // still be on screen for an earlier camera. Ahead work uses the current target.
+            // Hold the retained presentation of this camera until it has exact coverage.
             if !options.moving
                 && comp.pending > 0
                 && selection.is_none()
                 && late.is_empty()
                 && same_inputs
-                && self.retained_camera_frame((w, h)) == Some(dst)
+                && self.retained_camera_frame(view, (w, h)) == Some(dst)
             {
                 stats.exact = false;
                 stats.reduced = 0;
                 stats.standin = true;
                 stats.plan = 1;
                 stats.held = self.tiles.len() as u32;
-                return self.repeat_retained_camera(dst, Last { view, size: (w, h) }, stats, t0, submits0);
+                return self.repeat_retained_camera(dst, stats, t0, submits0);
             }
             let fuse_present = late.is_empty() && selection.is_none();
             present_encoder = self.composite(&comp, dst, background, w, h, !fuse_present, &mut stats)?;

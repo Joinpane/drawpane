@@ -1913,8 +1913,9 @@ impl TileCache {
         let t = f64::from(self.tile);
         let mut exact = Vec::new();
         let mut coarse = Vec::new();
-        let mut visits = 64;
-        for l in levels {
+        const LEVEL_VISITS: usize = 64;
+        let mut candidates = Vec::new();
+        'levels: for l in levels {
             let grid = l.level.grid();
             let to_grid = grid * to_page;
             let uncovered = missing.iter().copied().reduce(|a, b| a.union(b)).expect("coverage gap");
@@ -1930,39 +1931,58 @@ impl TileCache {
                 continue;
             }
             let count = (i64::from(i1) - i64::from(i0) + 1) * (i64::from(j1) - i64::from(j0) + 1);
-            if count > visits {
-                continue;
-            }
-            visits -= count;
             let to_frame = view * grid.inverse();
-            for j in j0..=j1 {
-                for i in i0..=i1 {
-                    let key = TileKey { level: l.id, i, j };
-                    let Some(e) = self
-                        .tiles
-                        .get(&key)
-                        .copied()
-                        .filter(|e| !e.stale && (l.overview || (e.slot as usize) < backed_slots))
-                    else {
-                        continue;
-                    };
-                    let (x, y) = (f64::from(i) * t, f64::from(j) * t);
-                    let dst = to_frame.transform_rect_bbox(Rect::new(x, y, x + t, y + t));
-                    if !missing.iter().any(|r| overlaps(*r, dst)) {
-                        continue;
-                    }
-                    let quad = Scaled { slot: e.slot, dst };
-                    if e.current() && e.exact && !e.reduced {
-                        self.pin_retained_tile(&key);
-                        exact.push(quad);
-                        missing = missing.into_iter().flat_map(|r| rect_minus(r, &[dst])).collect();
-                        if missing.is_empty() {
-                            exact.reverse();
-                            return (exact, None);
+            let candidate = |key: TileKey, e: &TileEntry| {
+                if e.stale || !l.overview && e.slot as usize >= backed_slots {
+                    return None;
+                }
+                let (x, y) = (f64::from(key.i) * t, f64::from(key.j) * t);
+                let dst = to_frame.transform_rect_bbox(Rect::new(x, y, x + t, y + t));
+                missing.iter().any(|r| overlaps(*r, dst)).then_some((
+                    key,
+                    Scaled { slot: e.slot, dst },
+                    e.current() && e.exact && !e.reduced,
+                ))
+            };
+            // Each level has its own bound. For a sparse span, count only resident tiles
+            // that can cover the gaps. A fine level cannot consume a coarser level's scan.
+            if count <= LEVEL_VISITS as i64 {
+                for j in j0..=j1 {
+                    for i in i0..=i1 {
+                        let key = TileKey { level: l.id, i, j };
+                        if let Some(tile) = self.tiles.get(&key).and_then(|e| candidate(key, e)) {
+                            candidates.push(tile);
                         }
-                    } else {
-                        coarse.push((key, quad));
                     }
+                }
+            } else {
+                for (&key, entry) in &self.tiles {
+                    if key.level == l.id
+                        && (i0..=i1).contains(&key.i)
+                        && (j0..=j1).contains(&key.j)
+                        && let Some(tile) = candidate(key, entry)
+                    {
+                        if candidates.len() == LEVEL_VISITS {
+                            candidates.clear();
+                            continue 'levels;
+                        }
+                        // Match grid order so the first gap and its cold job are stable.
+                        let at = candidates.partition_point(|(k, _, _)| (k.j, k.i) < (key.j, key.i));
+                        candidates.insert(at, tile);
+                    }
+                }
+            }
+            for (key, quad, full_effects) in candidates.drain(..) {
+                if full_effects {
+                    self.pin_retained_tile(&key);
+                    exact.push(quad);
+                    missing = missing.into_iter().flat_map(|r| rect_minus(r, &[quad.dst])).collect();
+                    if missing.is_empty() {
+                        exact.reverse();
+                        return (exact, None);
+                    }
+                } else {
+                    coarse.push((key, quad));
                 }
             }
         }
@@ -2368,7 +2388,7 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_level_cannot_hide_a_usable_stand_in() {
+    fn an_oversized_sparse_level_keeps_held_tiles_without_hiding_coarser_coverage() {
         let mut cache = TileCache::new(48, 8);
         cache.begin([0.0; 4], 0);
         for scale in [4.0, 1.0, 0.125] {
@@ -2382,10 +2402,11 @@ mod tests {
         let (under, gap) = cache.retained_camera_cover(view, Rect::new(0.0, 0.0, 192.0, 96.0), Rect::ZERO, 8, false);
         assert_eq!(
             under.len(),
-            1,
-            "the 4x scan is oversized and the 1/8x level is out of range"
+            2,
+            "the sparse 4x level and the 1x level cover the gap, and 1/8x is out of range"
         );
         assert_eq!(under[0].dst, Rect::new(0.0, 0.0, 48.0, 48.0));
+        assert_eq!(under[1].dst, Rect::new(0.0, 0.0, 12.0, 12.0));
         assert!(gap.is_some());
     }
 
