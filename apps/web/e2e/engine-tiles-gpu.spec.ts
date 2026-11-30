@@ -1021,6 +1021,178 @@ async function sample(
   );
 }
 
+/** A glass card (background blur and refraction) over crossed stripes, with a rectangle under it. */
+function glassCardPage(): { list: number[]; card: WireRecord; under: WireRecord } {
+  const list = new ListWriter(0xffffffff, 1);
+  list.reset();
+  const record = (
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    ops: WireRecord["ops"],
+  ): WireRecord => ({
+    flags: 0,
+    transform: [1, 0, 0, 1, x, y],
+    opacity: 1,
+    width: w,
+    height: h,
+    coarseBelow: 0,
+    reach: 0,
+    unsupported: 0,
+    paths: [{ kind: "rect", w, h, radii: [18, 18, 18, 18], smoothing: 0 }],
+    ops,
+    coarse: [],
+  });
+  const fill = (color: [number, number, number, number]): WireRecord["ops"] => [
+    { op: "fill", path: 0, evenOdd: false, paint: { kind: "solid", color } },
+  ];
+  let id = 1;
+  list.set(id++, ROOT, record(0, 0, 320, 240, fill([0.92, 0.9, 0.96, 1])));
+  for (let i = 0; i < 16; i++) {
+    const color: [number, number, number, number] =
+      i % 3 === 0 ? [1, 0.2, 0.2, 1] : i % 3 === 1 ? [0.2, 0.6, 1, 1] : [0.1, 0.7, 0.2, 1];
+    list.set(id++, ROOT, record(i * 20, 0, 8, 240, fill(color)));
+    list.set(id++, ROOT, record(0, i * 16, 320, 4, fill([0.1, 0.1, 0.2, 0.5])));
+  }
+  const under = record(70, 90, 60, 40, fill([0.95, 0.75, 0.1, 1]));
+  list.set(100, ROOT, under);
+  const card = record(60, 50, 120, 90, [
+    { op: "backgroundBlur", paths: [0], evenOdd: false, radius: 10 },
+    {
+      op: "glass",
+      paths: [0],
+      evenOdd: false,
+      kind: GLASS_KIND.box,
+      inradius: 18,
+      angle: -45,
+      intensity: 40,
+      refraction: 40,
+      depth: 8,
+      dispersion: 10,
+      frost: 2,
+      splay: 0,
+      boxRadii: [18, 18, 18, 18],
+      boxSmoothing: [0, 0, 0, 0],
+    },
+  ]);
+  list.set(101, ROOT, card);
+  return { list: [...list.finish()], card, under };
+}
+
+/**
+ * Drags record `id` through `moves` (page-unit positions) on one engine as the editor does: an
+ * exact frame at rest, moving frames with a budget, then rest again. A second engine replays
+ * every state with exact whole frames. Answers each moving frame's stats and its largest channel
+ * difference from the replay, and for the release the difference of its first frame from the
+ * last moving one (a settle correction) and of its exact frame from the replay.
+ */
+async function dragReplay(
+  page: Page,
+  build: GpuBuild,
+  list: number[],
+  id: number,
+  moves: [number, number][],
+) {
+  const patches = moves.map(([x, y], k) => {
+    const patch = new ListWriter(k + 1, k + 2);
+    patch.transform(id, [1, 0, 0, 1, x, y]);
+    return [...patch.finish()];
+  });
+  await openEngine(page, build);
+  const expectedBackend = build === "webgl" ? "webgl2" : "webgpu";
+  return page.evaluate(
+    async ({ list, patches, expectedBackend }) => {
+      const name = "/engine.js";
+      const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
+      await glue.default({ module_or_path: "/engine_bg.wasm" });
+      const requireOk = (out: { ok: boolean; message: string; free(): void }) => {
+        const { ok, message } = out;
+        out.free();
+        if (!ok) throw new Error(message);
+      };
+      const makeEngine = async () => {
+        const engine = new glue.Engine(0, 0);
+        const device = await glue.createGpu(null, 0);
+        try {
+          if (!device.ok) throw new Error(device.message);
+          if (device.backend !== expectedBackend)
+            throw new Error(`expected backend ${expectedBackend}, got ${device.backend}`);
+          if (!engine.attachGpu || !engine.renderGpu || !engine.gpuPixels)
+            throw new Error("the browser glue has no GPU entry points");
+          requireOk(engine.attachGpu(device));
+        } finally {
+          device.free();
+        }
+        requireOk(engine.apply(new Uint8Array(list)));
+        return engine;
+      };
+      type Engine = Awaited<ReturnType<typeof makeEngine>>;
+      const bg = new Float32Array([1, 1, 1, 1]);
+      const draw = async (engine: Engine, moving: boolean, budget: number) => {
+        const out = engine.renderGpu?.(320, 240, 1, 0, 0, 1, bg, moving, budget, true);
+        if (!out) throw new Error("no GPU renderer");
+        const stats = {
+          exact: out.exact,
+          plan: out.plan,
+          coarse: out.coarse,
+          pending: out.pending,
+        };
+        requireOk(out);
+        await engine.gpuFinished?.();
+        return stats;
+      };
+      const pixels = async (engine: Engine) => {
+        const out = await engine.gpuPixels?.();
+        if (!(out instanceof Uint8Array)) throw new Error(out?.message ?? "no GPU readback");
+        return out;
+      };
+      const diff = (a: Uint8Array, b: Uint8Array) => {
+        let max = 0;
+        for (let i = 0; i < a.length; i += 4) {
+          for (let c = 0; c < 3; c++)
+            max = Math.max(max, Math.abs((a[i + c] ?? 0) - (b[i + c] ?? 0)));
+        }
+        return max;
+      };
+      const settle = async (engine: Engine) => {
+        let stats = await draw(engine, false, 8);
+        const first = await pixels(engine);
+        for (let i = 0; i < 60 && !stats.exact; i++) stats = await draw(engine, false, 8);
+        return { stats, first, last: await pixels(engine) };
+      };
+      const dragged = await makeEngine();
+      const replay = await makeEngine();
+      try {
+        if (!(await settle(dragged)).stats.exact) throw new Error("the drag must start exact");
+        const frames = [];
+        let moved: Uint8Array = new Uint8Array();
+        for (const patch of patches) {
+          requireOk(dragged.apply(new Uint8Array(patch)));
+          requireOk(replay.apply(new Uint8Array(patch)));
+          const stats = await draw(dragged, true, 4);
+          moved = await pixels(dragged);
+          await draw(replay, false, 0);
+          frames.push({ ...stats, error: diff(moved, await pixels(replay)) });
+        }
+        const release = await settle(dragged);
+        return {
+          frames,
+          release: {
+            exact: release.stats.exact,
+            correction: diff(release.first, moved),
+            error: diff(release.last, await pixels(replay)),
+          },
+        };
+      } finally {
+        dragged.free();
+        replay.free();
+      }
+    },
+    { list, patches, expectedBackend },
+  );
+}
+
 /** A patterned backdrop with glass cards extending beyond the initial camera. */
 function stripedGlassPage(): number[] {
   const list = new ListWriter(0xffffffff, 1);
@@ -1629,12 +1801,35 @@ for (const build of ["browser", "webgl"] as const) {
         undefined,
         build,
       );
-      expect(dragged).toMatchObject({ plan: 2, drawn: 0, coarse: 1 });
+      // The drag repairs the exact frame shown with settled readers (`Gpu::repair_drag`).
+      expect(dragged).toMatchObject({ plan: 2, drawn: 0, coarse: 0, exact: true });
       expect([0, 1]).toContain(panned?.plan);
       expect([0, 1]).toContain(zoomed?.plan);
       expect(settled?.exact).toBe(true);
       expect(reference).toMatchObject({ exact: true, differingBytes: 0 });
     });
+
+    for (const [what, id, at] of [
+      ["a glass card", 101, [60, 50]],
+      ["the layer under a glass card", 100, [70, 90]],
+    ] as const) {
+      test(`dragging ${what} shows settled glass in every frame and settles without a correction`, async ({
+        page,
+      }) => {
+        const { list } = glassCardPage();
+        const moves: [number, number][] = [];
+        for (let k = 1; k <= 8; k++) moves.push([at[0] + 7 * k, at[1] + 3 * k]);
+        const { frames, release } = await dragReplay(page, build, list, id, moves);
+        const details = JSON.stringify({ frames, release });
+        for (const frame of frames) {
+          expect(frame, details).toMatchObject({ exact: true, coarse: 0, pending: 0 });
+          expect(frame.error, details).toBeLessThanOrEqual(2);
+        }
+        expect(release.exact, details).toBe(true);
+        expect(release.correction, details).toBeLessThanOrEqual(2);
+        expect(release.error, details).toBeLessThanOrEqual(2);
+      });
+    }
 
     test("a drag erases its selection where only the last frame showed it", async ({ page }) => {
       // The view opens elsewhere, so no tile is kept where the selection is moved in; moved out,

@@ -525,6 +525,7 @@ impl Engine {
                 && at.is_none_or(|select| select(last.view.as_coeffs()[0]))
             {
                 g.tiles.note_changed(&changed);
+                g.image_refined |= !soft.is_empty();
             }
             if full
                 || drag_parts && at.is_none_or(|select| g.last().is_some_and(|last| select(last.view.as_coeffs()[0])))
@@ -1830,12 +1831,7 @@ impl Engine {
                     self.generation,
                     background,
                     options,
-                    |tile_view, crop| {
-                        let reach = Self::plan_reader_halo(store, tile_view, Some(crop), false, replay_limit, None).0;
-                        let halo = reach.ceil() as i32;
-                        let halo = halo.saturating_add(halo & 1);
-                        (reach.is_finite() && i64::from(halo) <= i64::from(store.limits.halo)).then_some(halo)
-                    },
+                    |tile_view, crop| Self::tile_halo(store, tile_view, crop, replay_limit),
                 )
             })
         {
@@ -1846,6 +1842,29 @@ impl Engine {
         }
         let simple_reader_drag =
             options.moving && drag.as_ref().is_some_and(|d| d.split.is_none()) && self.store.nodes.len() <= 512;
+        // A live drag of root siblings over the exact frame shown: only what it changed is drawn
+        // again, with settled readers (`Gpu::repair_drag`). Nested scopes draw as before.
+        if simple_reader_drag
+            && options.budget_ms > 0.0
+            && !self.store.has_context()
+            && self.dragging.as_ref().is_some_and(|d| {
+                d.ids
+                    .iter()
+                    .all(|id| self.store.nodes.get(id).is_some_and(|n| n.parent == crate::store::ROOT))
+            })
+            && !self.uploading_in_view(view, (width, height))
+            && let Some(result) = self.gpu.as_mut().and_then(|gpu| {
+                let store = &self.store;
+                gpu.repair_drag(store, view, (width, height), self.generation, background, |crop| {
+                    Self::tile_halo(store, view, crop, replay_limit)
+                })
+            })
+        {
+            if result.as_ref().is_ok_and(|stats| stats.presented) {
+                self.drag_frame_presented(view);
+            }
+            return result;
+        }
         let composite_only = options.budget_ms < 0.0;
         let reuse_moving_halo = options.moving
             && options.budget_ms > 0.0
@@ -2109,6 +2128,16 @@ impl Engine {
             self.drag_frame_presented(view);
         }
         Ok(stats)
+    }
+
+    /// The even apron, in `view`'s device pixels, that readers painting in `crop` need, when it
+    /// fits the tile halo.
+    #[cfg(feature = "gpu-common")]
+    fn tile_halo(store: &Store, view: Affine, crop: Rect, replay_limit: u32) -> Option<i32> {
+        let reach = Self::plan_reader_halo(store, view, Some(crop), false, replay_limit, None).0;
+        let halo = reach.ceil() as i32;
+        let halo = halo.saturating_add(halo & 1);
+        (reach.is_finite() && i64::from(halo) <= i64::from(store.limits.halo)).then_some(halo)
     }
 
     #[cfg(feature = "gpu-common")]

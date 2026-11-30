@@ -198,22 +198,32 @@ test("reader motion waits for input and refines when drag, wheel or touch ends",
         return draw(...args);
       };
     });
+    const startRevision = await page.evaluate(
+      () => (window as unknown as Debug).drawpaneEngineView.last.revision,
+    );
     await page.mouse.move(point.x, point.y);
     await page.mouse.down();
     await page.mouse.move(point.x + 30, point.y);
-    const frames = await page.evaluate(async () => {
+    const moving = await page.evaluate(async (startRevision) => {
       const w = window as unknown as Debug;
       const tick = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       const until = performance.now() + 8000;
-      while (!w.drawpane.s.gesture || w.drawpaneEngineView.last.coarse === 0) {
+      const last = () => w.drawpaneEngineView.last;
+      while (
+        !w.drawpane.s.gesture ||
+        last().revision <= startRevision ||
+        last().plan !== "direct"
+      ) {
         if (performance.now() >= until) throw new Error("reader did not start moving");
         await tick();
       }
+      const { coarse, exact } = last();
       const before = w.engineDrawCalls;
       for (let i = 0; i < 8; i++) await tick();
-      return w.engineDrawCalls - before;
-    });
-    expect(frames).toBe(0);
+      return { frames: w.engineDrawCalls - before, coarse, exact };
+    }, startRevision);
+    // The drag repairs the exact frame shown with settled readers, then waits for input.
+    expect(moving).toEqual({ frames: 0, coarse: 0, exact: true });
 
     const frameNumber = () =>
       page.evaluate(() => (window as unknown as Debug).drawpaneEngineView.last.n);
