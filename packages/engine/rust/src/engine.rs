@@ -127,6 +127,12 @@ pub struct Dragging {
     view: Option<Affine>,
 }
 
+/// Records at most on a page whose edits during a gesture are drawn with settled readers
+/// (`Gpu::repair_edit`, or a whole exact frame when a repair can't run): each frame walks them
+/// all. Denser pages keep their retained tiles while moving.
+#[cfg(feature = "gpu-common")]
+const REPAIR_RECORDS: usize = 512;
+
 /// A drag as a frame needs it: which, its moves, its split, and where the selection is now and
 /// was when it began (page units).
 #[derive(Clone, Debug)]
@@ -453,9 +459,11 @@ impl Engine {
         } else {
             self.store.dirty(&strict, Affine::IDENTITY, 1.5)
         };
+        // What a repair redraws (`Gpu::repair_edit`): the precise changes, swept again only on a
+        // page a repair can run on, else the conservative ones.
         #[cfg(feature = "gpu-common")]
         let repair = match precise {
-            Some(p) if !full => {
+            Some(p) if !full && self.store.nodes.len() <= REPAIR_RECORDS => {
                 let p: Vec<Dirty> = p.iter().copied().filter(|d| !d.refine).collect();
                 self.store.dirty(&p, Affine::IDENTITY, 1.5)
             }
@@ -1850,7 +1858,10 @@ impl Engine {
                     self.generation,
                     background,
                     options,
-                    |tile_view, crop| Self::tile_halo(store, tile_view, crop, replay_limit),
+                    |tile_view, crop| {
+                        let max = i32::try_from(store.limits.halo).unwrap_or(i32::MAX);
+                        Self::tile_halo(store, tile_view, crop, replay_limit, max)
+                    },
                 )
             })
         {
@@ -1859,31 +1870,51 @@ impl Engine {
             }
             return result;
         }
-        let simple_reader_drag =
-            options.moving && drag.as_ref().is_some_and(|d| d.split.is_none()) && self.store.nodes.len() <= 512;
-        // A live drag of root siblings over the exact frame shown: only what it changed is drawn
-        // again, with settled readers (`Gpu::repair_drag`). Nested scopes draw as before.
-        if simple_reader_drag
+        // An edit while a gesture moves, at the camera the frame shown was drawn for (a drag
+        // anywhere in the tree, a resize, a group following its child): only what it changed is
+        // drawn again, with settled readers (`Gpu::repair_edit`). What the repair can't draw is
+        // drawn whole and exact, never with cheaper readers; while the GPU catches up the frame
+        // on screen stays. A drag whose picture moves exactly on its own (`split`) composites
+        // its parts instead, and dense pages keep their retained tiles.
+        let edited = self.gpu.as_ref().and_then(|g| g.shown_generation()) != Some(self.generation);
+        let repair = if editor_viewport
+            && options.moving
             && options.budget_ms > 0.0
+            && !self.store.readers().is_empty()
+            && self.store.nodes.len() <= REPAIR_RECORDS
             && !self.store.has_context()
-            && self.dragging.as_ref().is_some_and(|d| {
-                d.ids
-                    .iter()
-                    .all(|id| self.store.nodes.get(id).is_some_and(|n| n.parent == crate::store::ROOT))
-            })
+            && drag.as_ref().map_or(edited, |d| d.split.is_none())
             && !self.uploading_in_view(view, (width, height))
-            && let Some(result) = self.gpu.as_mut().and_then(|gpu| {
+        {
+            self.gpu.as_mut().and_then(|gpu| {
                 let store = &self.store;
-                gpu.repair_drag(store, view, (width, height), self.generation, background, |crop| {
-                    Self::tile_halo(store, view, crop, replay_limit)
+                gpu.repair_edit(store, view, (width, height), self.generation, background, |crop| {
+                    Self::tile_halo(store, view, crop, replay_limit, max_apron)
                 })
             })
-        {
-            if result.as_ref().is_ok_and(|stats| stats.presented) {
-                self.drag_frame_presented(view);
+        } else {
+            None
+        };
+        let exact_whole = match repair {
+            Some(crate::gpu::Repair::Shown(result)) => {
+                if result.as_ref().is_ok_and(|stats| stats.presented) {
+                    self.drag_frame_presented(view);
+                }
+                return result;
             }
-            return result;
-        }
+            Some(crate::gpu::Repair::Whole) => true,
+            None => false,
+        };
+        // What the repair can't draw is planned and drawn as at rest: settled readers, its
+        // aprons and wide plans, never the moving path's cheaper ones.
+        let options = TiledOptions {
+            moving: options.moving && !exact_whole,
+            ..options
+        };
+        let simple_reader_drag = exact_whole
+            || options.moving
+                && drag.as_ref().is_some_and(|d| d.split.is_none())
+                && self.store.nodes.len() <= REPAIR_RECORDS;
         let composite_only = options.budget_ms < 0.0;
         let reuse_moving_halo = options.moving
             && options.budget_ms > 0.0
@@ -2018,7 +2049,7 @@ impl Engine {
                 y1: height as i32,
             },
         };
-        let prefix = if simple_reader_drag && options.budget_ms > 0.0 {
+        let prefix = if simple_reader_drag && !exact_whole && options.budget_ms > 0.0 {
             self.dragging.as_ref().and_then(|d| {
                 let kids = &self.store.nodes.get(&crate::store::ROOT)?.children;
                 // The prefix must end at a root sibling boundary before every edited
@@ -2150,13 +2181,13 @@ impl Engine {
     }
 
     /// The even apron, in `view`'s device pixels, that readers painting in `crop` need, when it
-    /// fits the tile halo.
+    /// is at most `max`.
     #[cfg(feature = "gpu-common")]
-    fn tile_halo(store: &Store, view: Affine, crop: Rect, replay_limit: u32) -> Option<i32> {
+    fn tile_halo(store: &Store, view: Affine, crop: Rect, replay_limit: u32, max: i32) -> Option<i32> {
         let reach = Self::plan_reader_halo(store, view, Some(crop), false, replay_limit, None).0;
         let halo = reach.ceil() as i32;
         let halo = halo.saturating_add(halo & 1);
-        (reach.is_finite() && i64::from(halo) <= i64::from(store.limits.halo)).then_some(halo)
+        (reach.is_finite() && halo <= max).then_some(halo)
     }
 
     #[cfg(feature = "gpu-common")]

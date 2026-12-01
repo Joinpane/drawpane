@@ -1085,6 +1085,108 @@ function glassCardPage(): { list: number[]; card: WireRecord; under: WireRecord 
 }
 
 /**
+ * A design shaped like the one a user dragged on (a frame, not the page root): a clipping frame
+ * holding a photo, a glass card dragged over it, a glass pill over a vector globe the drag never
+ * reaches, and a group with glass over text-like strokes.
+ */
+function nestedGlassPage() {
+  const list = new ListWriter(0xffffffff, 1);
+  list.reset();
+  const rect = (
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    radius: number,
+    ops: WireRecord["ops"],
+    flags = 0,
+  ): WireRecord => ({
+    flags,
+    transform: [1, 0, 0, 1, x, y],
+    opacity: 1,
+    width: w,
+    height: h,
+    coarseBelow: 0,
+    reach: 0,
+    unsupported: 0,
+    paths: [{ kind: "rect", w, h, radii: [radius, radius, radius, radius], smoothing: 0 }],
+    ops,
+    coarse: [],
+  });
+  const fill = (color: [number, number, number, number]): WireRecord["ops"][number] => ({
+    op: "fill",
+    path: 0,
+    evenOdd: false,
+    paint: { kind: "solid", color },
+  });
+  const glass = (refraction: number, depth: number, radius: number): WireRecord["ops"] => [
+    fill([1, 1, 1, 0.23]),
+    {
+      op: "glass",
+      paths: [0],
+      evenOdd: false,
+      kind: GLASS_KIND.box,
+      inradius: radius,
+      angle: -45,
+      intensity: 71,
+      refraction,
+      depth,
+      dispersion: 12,
+      frost: 2,
+      splay: 0,
+      boxRadii: [radius, radius, radius, radius],
+      boxSmoothing: [0, 0, 0, 0],
+    },
+  ];
+  // Laid out to sit inside a 480 x 320 view at 155% (page x 8..318, y 4..210).
+  const frame = 200;
+  list.set(
+    frame,
+    ROOT,
+    rect(12, 8, 300, 196, 12, [
+      fill([0.95, 0.94, 0.9, 1]),
+      { op: "clip", path: 0, evenOdd: false },
+      { op: "children" },
+      { op: "unclip" },
+    ]),
+  );
+  list.set(
+    201,
+    frame,
+    rect(6, 6, 200, 150, 0, [
+      {
+        op: "fill",
+        path: 0,
+        evenOdd: false,
+        paint: { kind: "image", image: 1, matrix: [200, 0, 0, 150, 0, 0], tile: false, opacity: 1 },
+      },
+    ]),
+  );
+  // The globe: rings and meridians under the pill, which the drags never reach.
+  for (let k = 0; k < 6; k++) {
+    const side = 70 - k * 6;
+    const color: [number, number, number, number] = k % 2 ? [0.1, 0.4, 0.8, 1] : [0.95, 0.95, 1, 1];
+    list.set(210 + k, frame, rect(222 + k * 3, 96 + k * 3, side, side, side / 2, [fill(color)]));
+  }
+  for (let k = 0; k < 4; k++) {
+    list.set(220 + k, frame, rect(229 + k * 16, 94, 3, 74, 1, [fill([0.05, 0.2, 0.5, 1])]));
+  }
+  list.set(230, frame, rect(212, 118, 84, 34, 17, glass(81, 16, 17)));
+  // Group 1: text-like strokes with glass over them.
+  const group = 240;
+  const groupRecord = (w: number, h: number) =>
+    rect(8, 158, w, h, 0, [{ op: "children" }], FLAG.group);
+  list.set(group, frame, groupRecord(110, 34));
+  for (let k = 0; k < 7; k++) {
+    list.set(241 + k, group, rect(k * 15, 4, 8, 26, 2, [fill([0.12, 0.1, 0.2, 1])]));
+  }
+  list.set(250, group, rect(50, 0, 60, 34, 12, glass(60, 12, 12)));
+  // Rectangle 3: the card dragged over the photo.
+  list.set(260, frame, rect(20, 16, 80, 84, 24, glass(81, 20, 24)));
+  return { list: [...list.finish()], frame, group, groupRecord, card: 260, groupGlass: 250 };
+}
+
+/**
  * Drags record `id` through `moves` (page-unit positions) on one engine as the editor does: an
  * exact frame at rest, moving frames with a budget, then rest again. A second engine replays
  * every state with exact whole frames. Answers each moving frame's stats and its largest channel
@@ -1104,10 +1206,28 @@ async function dragReplay(
     patch.transform(id, [1, 0, 0, 1, x, y]);
     return [...patch.finish()];
   });
+  return replayEdits(page, build, list, patches, { size: [480, 320], zoom: 1, x: 0, y: 0, dpr });
+}
+
+type ReplayView = { size: [number, number]; zoom: number; x: number; y: number; dpr: number };
+
+/**
+ * `dragReplay` with the edits given as patches, at `view` (CSS pixels, as the editor's camera),
+ * with an optional photo (`image`, a striped gradient) put on both engines first.
+ */
+async function replayEdits(
+  page: Page,
+  build: GpuBuild,
+  list: number[],
+  patches: number[][],
+  view: ReplayView,
+  image?: { id: number; width: number; height: number },
+) {
   await openEngine(page, build);
   const expectedBackend = build === "webgl" ? "webgl2" : "webgpu";
   return page.evaluate(
-    async ({ list, patches, expectedBackend, dpr }) => {
+    async ({ list, patches, expectedBackend, view, image }) => {
+      const { dpr } = view;
       const name = "/engine.js";
       const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
       await glue.default({ module_or_path: "/engine_bg.wasm" });
@@ -1130,17 +1250,32 @@ async function dragReplay(
           device.free();
         }
         requireOk(engine.apply(new Uint8Array(list)));
+        if (image) {
+          const rgba = new Uint8Array(image.width * image.height * 4);
+          for (let y = 0; y < image.height; y++) {
+            for (let x = 0; x < image.width; x++) {
+              const at = (y * image.width + x) * 4;
+              const band = ((x >> 3) + (y >> 4)) % 3;
+              rgba[at] = band === 0 ? 230 : (x * 255) / image.width;
+              rgba[at + 1] = band === 1 ? 210 : (y * 255) / image.height;
+              rgba[at + 2] = band === 2 ? 240 : 90;
+              rgba[at + 3] = 255;
+            }
+          }
+          requireOk(engine.putImage(image.id, image.width, image.height, rgba, false));
+        }
         return engine;
       };
       type Engine = Awaited<ReturnType<typeof makeEngine>>;
       const bg = new Float32Array([1, 1, 1, 1]);
+      const [cssW, cssH] = view.size;
       const draw = async (engine: Engine, moving: boolean, budget: number) => {
         const out = engine.renderGpu?.(
-          480 * dpr,
-          320 * dpr,
-          1,
-          0,
-          0,
+          cssW * dpr,
+          cssH * dpr,
+          view.zoom,
+          view.x,
+          view.y,
           dpr,
           bg,
           moving,
@@ -1206,7 +1341,7 @@ async function dragReplay(
         replay.free();
       }
     },
-    { list, patches, expectedBackend, dpr },
+    { list, patches, expectedBackend, view, image },
   );
 }
 
@@ -1842,6 +1977,69 @@ for (const build of ["browser", "webgl"] as const) {
         for (const frame of frames) {
           // Only the moved card's glass is drawn again: the far card stays out of the crop.
           expect(frame, details).toMatchObject({ exact: true, coarse: 0, pending: 0, glassOps: 1 });
+          expect(frame.error, details).toBeLessThanOrEqual(2);
+        }
+        expect(release.exact, details).toBe(true);
+        expect(release.correction, details).toBeLessThanOrEqual(2);
+        expect(release.error, details).toBeLessThanOrEqual(2);
+      });
+    }
+
+    test("a glass card that jumps far mid-drag keeps repairing exactly", async ({ page }) => {
+      // One move's damage covers most of the view: it must not leave the rest of the drag on
+      // cheaper glass (review of #394, P1a).
+      const { list } = glassCardPage();
+      const moves: [number, number][] = [
+        [67, 53],
+        [300, 200],
+        [307, 203],
+        [314, 206],
+        [321, 209],
+      ];
+      const { frames, release } = await dragReplay(page, build, list, 101, moves, 2);
+      const details = JSON.stringify({ frames, release });
+      for (const frame of frames) {
+        expect(frame, details).toMatchObject({ exact: true, coarse: 0, pending: 0 });
+        expect(frame.error, details).toBeLessThanOrEqual(2);
+      }
+      expect(release.exact, details).toBe(true);
+      expect(release.correction, details).toBeLessThanOrEqual(2);
+    });
+
+    for (const [what, nested] of [
+      ["a glass card inside a frame", "frame"],
+      ["glass inside a group that follows its child", "group"],
+    ] as const) {
+      test(`dragging ${what} at 155% on Retina keeps every glass exact`, async ({ page }) => {
+        const scene = nestedGlassPage();
+        const patches: number[][] = [];
+        for (let k = 1; k <= 8; k++) {
+          const patch = new ListWriter(k, k + 1);
+          if (nested === "frame") {
+            patch.transform(scene.card, [1, 0, 0, 1, 20 + 6 * k, 16 + 3 * k]);
+          } else {
+            // The group's bounds follow the moved child, so the patch also sets the group: no
+            // inferred drag, as the editor sends it.
+            patch.set(scene.group, scene.frame, scene.groupRecord(110 + 4 * k, 34));
+            patch.transform(scene.groupGlass, [1, 0, 0, 1, 50 + 4 * k, 0]);
+          }
+          patches.push([...patch.finish()]);
+        }
+        const view: ReplayView = { size: [480, 320], zoom: 1.55, x: -12.5, y: -6, dpr: 2 };
+        const image = { id: 1, width: 200, height: 150 };
+        const { frames, release } = await replayEdits(
+          page,
+          build,
+          scene.list,
+          patches,
+          view,
+          image,
+        );
+        const details = JSON.stringify({ frames, release });
+        for (const frame of frames) {
+          // A repair (plan 2) that redraws the moved glass and leaves the pill's pixels alone.
+          expect(frame, details).toMatchObject({ exact: true, coarse: 0, pending: 0, plan: 2 });
+          expect(frame.glassOps, details).toBeGreaterThan(0);
           expect(frame.error, details).toBeLessThanOrEqual(2);
         }
         expect(release.exact, details).toBe(true);

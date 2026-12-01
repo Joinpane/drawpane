@@ -872,11 +872,16 @@ struct ScratchTile {
 
 /// A drag repair's crop starts on the frame's level grid modulo this many device pixels, as a
 /// tile does modulo `TILE`: the even phase glass rims want, and the phase of every blur pyramid
-/// step up to it (`Gpu::repair_drag`).
+/// step up to it (`Gpu::repair_edit`).
 const REPAIR_ALIGN: i64 = 64;
-/// The largest crop a drag repairs, in device pixels: a crop past it costs as much as the
-/// whole frame it is cut from, so the drag draws as before.
-const REPAIR_PIXELS: usize = 2_000_000;
+/// What `Gpu::repair_edit` did.
+pub enum Repair {
+    /// A frame was presented: the repaired one, the one shown unchanged, or the one on screen
+    /// again while the GPU catches up.
+    Shown(Result<DrawStats>),
+    /// The frame on screen can't be repaired: an exact whole frame is drawn instead.
+    Whole,
+}
 
 struct MotionPrefix {
     texture: wgpu::Texture,
@@ -1868,7 +1873,7 @@ pub struct Gpu {
     /// The camera and size of the retained-source composite on screen.
     retained_camera_view: Option<Last>,
     /// An image shown changed resolution since the frame shown was drawn, which
-    /// `TileCache::changed` doesn't hold: a drag can't repair that frame (`repair_drag`).
+    /// `TileCache::changed` doesn't hold: a drag can't repair that frame (`repair_edit`).
     pub image_refined: bool,
     /// Tiles a held retained camera already refused because no slot could hold the
     /// drawn tile or its bake hit a limit, so the hold skips them for the tiles
@@ -8867,19 +8872,25 @@ impl Gpu {
         Ok(stats)
     }
 
-    /// Repairs the frame shown for a live drag (drag plan, section 1). That frame is exact for
-    /// an earlier state at this camera, and `TileCache::changed` holds every change since, grown
-    /// to the readers it reaches. Only those device pixels are drawn again, with settled
-    /// readers, in a crop laid out like a tile: its origin on the frame's level grid modulo
-    /// `REPAIR_ALIGN` (so pyramids keep the phase a whole frame and its tiles use), an apron of
-    /// the readers' reach (`halo_for`) on every side. The crop is copied over a copy of the
-    /// frame, so the whole repair is published in one presentation. While the GPU is still
-    /// drawing earlier frames the frame shown is presented again and the repair waits for it
-    /// (`pending`), keeping what has changed for the next call. None when the frame can't be
-    /// proved current outside the changes, the readers there reach past the tile halo, the
-    /// crop is past `REPAIR_PIXELS`, or a limit stops it: the caller then draws as before.
+    /// The generation the frame shown was drawn at, if one was.
+    pub fn shown_generation(&self) -> Option<u64> {
+        self.shown.map(|s| s.0)
+    }
+
+    /// Repairs the frame shown after an edit during a gesture (drag plan, section 1). That frame
+    /// is exact for an earlier state at this camera, and `TileCache::repair` holds every change
+    /// since, grown to the readers it reaches. Only those device pixels are drawn again, with
+    /// settled readers, in a crop laid out like a tile: its origin on the frame's level grid
+    /// modulo `REPAIR_ALIGN` (so pyramids keep the phase a whole frame and its tiles use), an
+    /// apron of the readers' reach (`halo_for`) on every side. The crop is copied over a copy of
+    /// the frame, so the repair is published in one presentation, and pixels outside the
+    /// changes stay the exact ones on screen. While the GPU is still drawing earlier frames the
+    /// frame on screen is presented again and the changes wait for the next call. None when the
+    /// camera or size moved (camera motion draws it); `Repair::Whole` when the frame on screen
+    /// can't be proved current outside the changes, or the crop can't be drawn here: the caller
+    /// then draws an exact whole frame, never one with cheaper readers.
     #[allow(clippy::too_many_arguments)]
-    pub fn repair_drag(
+    pub fn repair_edit(
         &mut self,
         store: &Store,
         view: Affine,
@@ -8887,30 +8898,50 @@ impl Gpu {
         generation: u64,
         background: [f32; 4],
         halo_for: impl Fn(Rect) -> Option<i32>,
-    ) -> Option<Result<DrawStats>> {
-        let (cur, last, shown) = (self.cur?, self.last?, self.shown?);
-        let bg_bits = background.map(f32::to_bits);
-        if last.view != view
-            || last.size != size
-            || (shown.1, shown.2) != (bg_bits, true)
-            || self.retained_camera_view.is_some()
-            || self.screen.standin.is_some()
-            || self.reader_halo.is_some()
-            || self.image_refined
-            || store.provisional_shown().is_some()
-            || self.pending_images.keys().next().is_some()
-        {
+    ) -> Option<Repair> {
+        let (Some(cur), Some(last)) = (self.cur, self.last) else {
+            return Some(Repair::Whole);
+        };
+        if last.view != view || last.size != size {
             return None;
         }
+        let bg_bits = background.map(f32::to_bits);
         let (t0, submits0) = (now(), self.submits);
-        let changed = self
-            .tiles
-            .repair()
-            .iter()
-            .map(|r| view.transform_rect_bbox(*r))
-            .reduce(|a, b| a.union(b));
+        let on_screen = self.retained_camera_view.is_none() && self.screen.standin.is_none();
+        if on_screen {
+            // On WebGL2 `check` polls, so the GPU's progress is current.
+            if let Err(e) = self.check() {
+                return Some(Repair::Shown(Err(e)));
+            }
+            if self.gpu_behind(1) {
+                // The canvas keeps showing `cur`: presenting it again would only queue another
+                // full blit behind the work being waited for. What changed waits in the ledger
+                // and is repaired in one go for the latest state once the GPU catches up.
+                return Some(Repair::Shown(Ok(DrawStats {
+                    presented: true,
+                    standin: true,
+                    plan: 1,
+                    pending: 1,
+                    in_progress: true,
+                    ..DrawStats::default()
+                })));
+            }
+        }
+        let Some(shown) = self
+            .shown
+            .filter(|s| on_screen && (s.1, s.2) == (bg_bits, true))
+            .filter(|_| {
+                self.reader_halo.is_none()
+                    && !self.image_refined
+                    && store.provisional_shown().is_none()
+                    && self.pending_images.keys().next().is_none()
+            })
+        else {
+            return Some(Repair::Whole);
+        };
+        let changed = self.tiles.repair().map(|r| view.transform_rect_bbox(r));
         if changed.is_none() && shown.0 != generation {
-            return None;
+            return Some(Repair::Whole);
         }
         let damage = changed.map_or(
             IRect {
@@ -8932,40 +8963,28 @@ impl Gpu {
             if result.is_ok() {
                 self.set_shown(generation, bg_bits, true);
             }
-            return Some(result);
+            return Some(Repair::Shown(result));
         }
-        let halo = halo_for(Rect::new(
-            f64::from(damage.x0),
-            f64::from(damage.y0),
-            f64::from(damage.x1),
-            f64::from(damage.y1),
-        ))?;
-        let (_, grid) = crate::tiles::Level::of(view)?;
+        let (Some(halo), Some((_, grid))) = (
+            halo_for(Rect::new(
+                f64::from(damage.x0),
+                f64::from(damage.y0),
+                f64::from(damage.x1),
+                f64::from(damage.y1),
+            )),
+            crate::tiles::Level::of(view),
+        ) else {
+            return Some(Repair::Whole);
+        };
         let snap = |v: i32, g: i64| v - (i64::from(v) - g).rem_euclid(REPAIR_ALIGN) as i32;
         let (x0, y0) = (snap(damage.x0 - halo, grid.0), snap(damage.y0 - halo, grid.1));
-        // Sizes rounded up too, so the crops of one drag share a scratch target.
+        // Sizes rounded up too, so the crops of one gesture share a scratch target. A crop is
+        // never larger than the padded whole frame it is cut from, so it never costs more.
         let step = REPAIR_ALIGN as u32;
         let (cw, ch) = (
             ((damage.x1 + halo - x0) as u32).next_multiple_of(step),
             ((damage.y1 + halo - y0) as u32).next_multiple_of(step),
         );
-        if cw as usize * ch as usize > REPAIR_PIXELS {
-            return None;
-        }
-        // On WebGL2 `check` polls, so the GPU's progress is current.
-        if let Err(e) = self.check() {
-            return Some(Err(e));
-        }
-        if self.gpu_behind(1) {
-            let stats = DrawStats {
-                standin: true,
-                plan: 1,
-                pending: 1,
-                in_progress: true,
-                ..DrawStats::default()
-            };
-            return Some(self.finish_frame(cur, stats, t0, submits0, None));
-        }
         self.abort_pending_tile();
         self.abort_pending_whole();
         self.forget_motion_prefix();
@@ -8976,12 +8995,18 @@ impl Gpu {
             self.last_compute_used = false;
             self.gates_off_screen();
         }
+        // Into the other frame, over a copy of `cur`: writing `cur` itself right after its
+        // presentation measured slower on a T4 (WebGL2 present interval p95 18 -> 25-33 ms).
         let dst = self.next_frame();
         let ready = self
             .ensure_frame(dst, size.0, size.1)
             .and_then(|()| self.ensure_scratch_size(cw, ch));
         if let Err(e) = ready {
-            return (e.code != ErrorCode::Limit).then_some(Err(e));
+            return Some(if e.code == ErrorCode::Limit {
+                Repair::Whole
+            } else {
+                Repair::Shown(Err(e))
+            });
         }
         let crop = Frame {
             width: cw as u16,
@@ -9020,7 +9045,11 @@ impl Gpu {
             Ok(stats) => stats,
             Err(e) => {
                 self.discard_draw();
-                return (e.code != ErrorCode::Limit).then_some(Err(e));
+                return Some(if e.code == ErrorCode::Limit {
+                    Repair::Whole
+                } else {
+                    Repair::Shown(Err(e))
+                });
             }
         };
         let (dw, dh) = damage.size();
@@ -9032,7 +9061,7 @@ impl Gpu {
         );
         let active = match self.finish_scratch_to_frame(Some(copy), 3, None) {
             Ok(active) => active,
-            Err(e) => return Some(Err(e)),
+            Err(e) => return Some(Repair::Shown(Err(e))),
         };
         let exact = stats.exact() && active.total_reduced == 0;
         active.record_into(&mut stats, now() - t0);
@@ -9050,7 +9079,7 @@ impl Gpu {
             self.set_cur_page(true);
             self.set_shown(generation, bg_bits, exact);
         }
-        Some(result)
+        Some(Repair::Shown(result))
     }
 
     /// Reprojects the exact source in `cur` for each moving camera. Cached stand-ins fill
