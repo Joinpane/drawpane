@@ -1883,6 +1883,8 @@ pub struct Gpu {
     pub image_refined: bool,
     /// Main-thread milliseconds a repair took per reader it replayed, lately: its estimate.
     repair_ms_per_reader: f64,
+    /// The size of the last repair's crop (`Gpu::repair_edit`).
+    repair_crop: (u32, u32),
     /// Tiles a held retained camera already refused because no slot could hold the
     /// drawn tile or its bake hit a limit, so the hold skips them for the tiles
     /// behind them and never retries one. Keyed by the camera, size and generation
@@ -2858,6 +2860,7 @@ impl Gpu {
             retained_camera_view: None,
             image_refined: false,
             repair_ms_per_reader: 1.0,
+            repair_crop: (0, 0),
             retained_refused: HashSet::new(),
             retained_refused_at: None,
             retained_halo_refused: HashSet::new(),
@@ -9014,13 +9017,27 @@ impl Gpu {
         };
         let snap = |v: i32, g: i64| v - (i64::from(v) - g).rem_euclid(REPAIR_ALIGN) as i32;
         let (x0, y0) = (snap(damage.x0 - halo, grid.0), snap(damage.y0 - halo, grid.1));
-        // Sizes rounded up too, so the crops of one gesture share a scratch target. A crop is
-        // never larger than the padded whole frame it is cut from, so it never costs more.
+        // The crops of one gesture share a scratch target: a new size reallocates it and the
+        // readers' targets, a GPU stall on WebGL2. One grows by a quarter at a time and shrinks
+        // only once it is past twice what's needed. A crop is never larger than the padded
+        // whole frame it is cut from, so it never costs more.
         let step = REPAIR_ALIGN as u32;
+        let fit = |need: i32, last: u32| {
+            let need = need as u32;
+            if last >= need && last <= need.saturating_mul(2) {
+                last
+            } else {
+                (need + need / 4)
+                    .next_multiple_of(step)
+                    .min(self.max_texture_2d)
+                    .max(need)
+            }
+        };
         let (cw, ch) = (
-            ((damage.x1 + halo - x0) as u32).next_multiple_of(step),
-            ((damage.y1 + halo - y0) as u32).next_multiple_of(step),
+            fit(damage.x1 + halo - x0, self.repair_crop.0),
+            fit(damage.y1 + halo - y0, self.repair_crop.1),
         );
+        self.repair_crop = (cw, ch);
         let crop_rect = Rect::new(
             f64::from(x0),
             f64::from(y0),
