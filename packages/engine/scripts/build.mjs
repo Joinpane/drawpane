@@ -224,8 +224,9 @@ if (!skip) {
     execFileSync("mise", ["trust", "--quiet", join(here, "mise.toml")], { stdio: "ignore" });
   } catch {}
   // Panic locations hold source paths. Mapped to fixed names, a module is the same bytes, and so
-  // the same gzipped size, on every machine: its path lengths otherwise move the data every
-  // address in the code points at, by a few hundred gzipped bytes between checkouts.
+  // the same gzipped size, wherever it's built on one kind of host (CI's and Modal's x86_64 builds
+  // match): path lengths otherwise move the data every address in the code points at, by a few
+  // hundred gzipped bytes between checkouts. Budgets are judged on CI's build.
   let cargoHome = "";
   try {
     cargoHome = execFileSync("mise", ["exec", "--", "printenv", "CARGO_HOME"], {

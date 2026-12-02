@@ -1953,10 +1953,16 @@ motion prefix cache removed to pay for it. Review then measured that cache earni
 drags the repair can't take (an image still uploading) repaint all ordinary paint each frame
 without it, 1.5 to 9.0 ms per frame on SwiftShader WebGL2. Restoring it costs 1,943 B; the rest of
 the review's fixes about 460 B. 96 B came back from deriving a reader's device reach from its
-local one. Sizes also stopped depending on the machine: panic locations held the checkout's and
-the Cargo home's paths, whose lengths move the data every address in the code points at, so CI
-and Modal measured a few hundred gzipped bytes more than a local build of the same commit.
-`build.mjs` maps both to fixed names, and the module is 1,475,877 B wherever it's built.
+local one, and 876 B from compiling naga's shader error reporting (codespan-reporting, termcolor,
+unicode-width) for size, as naga itself is: it only runs when a shader fails. CI builds it to
+1,475,373 B.
+
+Sizes also depended on the checkout. Panic locations held the Cargo home's path, and its length
+moves the data every address in the code points at: one commit measured 1,476,249 B on CI and
+Modal and 1,475,915 B in a local checkout. `build.mjs` now maps that path and the engine's own to
+fixed names and prints sizes in bytes, and CI's and Modal's x86_64 builds match to the byte. An
+aarch64 host still builds a few hundred bytes apart from them, so a budget is judged on CI's
+number.
 
 ### Measured on a T4 (three paired runs against main with #330)
 
