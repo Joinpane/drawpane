@@ -17,6 +17,7 @@ import {
   GLASS_KIND,
   JOIN,
   ListWriter,
+  MASK,
   PathData,
   ROOT,
   type WireRecord,
@@ -1223,11 +1224,12 @@ async function replayEdits(
   view: ReplayView,
   image?: { id: number; width: number; height: number },
   far: [x: number, y: number, w: number, h: number] = [0, 0, 0, 0],
+  lens: [x: number, y: number, w: number, h: number] = [0, 0, 0, 0],
 ) {
   await openEngine(page, build);
   const expectedBackend = build === "webgl" ? "webgl2" : "webgpu";
   return page.evaluate(
-    async ({ list, patches, expectedBackend, view, image, far }) => {
+    async ({ list, patches, expectedBackend, view, image, far, lens }) => {
       const { dpr } = view;
       const name = "/engine.js";
       const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
@@ -1314,6 +1316,21 @@ async function replayEdits(
         }
         return max;
       };
+      // The columns of `lens` (device pixels) that match within 2/255, and the ones that don't.
+      const lensColumns = (a: Uint8Array, b: Uint8Array) => {
+        let [same, differ] = [0, 0];
+        for (let x = lens[0]; x < lens[0] + lens[2]; x++) {
+          let max = 0;
+          for (let y = lens[1]; y < lens[1] + lens[3]; y++) {
+            const i = (y * width + x) * 4;
+            for (let c = 0; c < 3; c++)
+              max = Math.max(max, Math.abs((a[i + c] ?? 0) - (b[i + c] ?? 0)));
+          }
+          if (max <= 2) same++;
+          else differ++;
+        }
+        return [same, differ];
+      };
       const diff = (a: Uint8Array, b: Uint8Array) => {
         let max = 0;
         for (let i = 0; i < a.length; i += 4) {
@@ -1348,6 +1365,7 @@ async function replayEdits(
             ...stats,
             error: diff(moved, exact),
             farError: farDiff(moved, exact),
+            lens: lensColumns(moved, exact),
             held: diff(moved, before) === 0,
           });
         }
@@ -1365,8 +1383,64 @@ async function replayEdits(
         replay.free();
       }
     },
-    { list, patches, expectedBackend, view, image, far },
+    { list, patches, expectedBackend, view, image, far, lens },
   );
+}
+
+/** A rectangle record at (x, y) in its parent, with `more` over the defaults. */
+function wireRect(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  ops: WireRecord["ops"],
+  more: Partial<WireRecord> = {},
+): WireRecord {
+  return {
+    flags: 0,
+    transform: [1, 0, 0, 1, x, y],
+    opacity: 1,
+    width: w,
+    height: h,
+    coarseBelow: 0,
+    reach: 0,
+    unsupported: 0,
+    paths: [{ kind: "rect", w, h, radii: [0, 0, 0, 0], smoothing: 0 }],
+    ops,
+    coarse: [],
+    ...more,
+  };
+}
+
+function solidFill(color: [number, number, number, number]): WireRecord["ops"][number] {
+  return { op: "fill", path: 0, evenOdd: false, paint: { kind: "solid", color } };
+}
+
+/** A small rounded glass lens, frosted. */
+function smallGlass(x: number, y: number, w: number, h: number): WireRecord {
+  const glass = glassCardPage().card.ops.find((op) => op.op === "glass");
+  if (!glass) throw new Error("the card has no glass");
+  return wireRect(
+    x,
+    y,
+    w,
+    h,
+    [solidFill([1, 1, 1, 0.23]), { ...glass, refraction: 81, intensity: 71, depth: 4 }],
+    { paths: [{ kind: "rect", w, h, radii: [14, 14, 14, 14], smoothing: 0 }] },
+  );
+}
+
+function blurOp(radius: number): WireRecord["ops"][number] {
+  return { op: "backgroundBlur", paths: [0], evenOdd: false, radius };
+}
+
+/** The same move of `id`, to each of `xs` at `y`, one revision each from `from`. */
+function movesOf(id: number, xs: number[], y: number, from = 1): number[][] {
+  return xs.map((x, k) => {
+    const patch = new ListWriter(from + k, from + k + 1);
+    patch.transform(id, [1, 0, 0, 1, x, y]);
+    return [...patch.finish()];
+  });
 }
 
 /** A patterned backdrop with glass cards extending beyond the initial camera. */
@@ -2095,69 +2169,32 @@ for (const build of ["browser", "webgl"] as const) {
       dense: "readers too costly to repair exactly",
       hidden: "hidden readers",
       clipped: "readers clipped away",
+      transparent: "readers in a transparent group",
+      masked: "readers outside their mask",
     } as const;
-    for (const kind of ["dense", "hidden", "clipped"] as const) {
+    for (const kind of ["dense", "hidden", "clipped", "transparent", "masked"] as const) {
       test(`a drag over ${overReaders[kind]} moves on every input`, async ({ page }) => {
         // The review of #394 (P1): a costly repair must not freeze the dragged object until
         // release. Past the bound the gesture's repairs draw readers coarsely: the object moves
         // on every input, nothing is marked exact unless it is, what's far from the drag stays
-        // exact, and release settles exact. Readers inside a hidden group, or wholly outside
-        // their frame's clip, cost nothing.
+        // exact, and release settles exact. Readers that draw nothing (hidden, in a transparent
+        // group, wholly outside their frame's clip or their mask) cost nothing.
         test.setTimeout(240_000);
         const list = new ListWriter(0xffffffff, 1);
         list.reset();
-        const rect = (
-          x: number,
-          y: number,
-          w: number,
-          h: number,
-          ops: WireRecord["ops"],
-          flags = 0,
-          radius = 0,
-        ): WireRecord => ({
-          flags,
-          transform: [1, 0, 0, 1, x, y],
-          opacity: 1,
-          width: w,
-          height: h,
-          coarseBelow: 0,
-          reach: 0,
-          unsupported: 0,
-          paths: [{ kind: "rect", w, h, radii: [radius, radius, radius, radius], smoothing: 0 }],
-          ops,
-          coarse: [],
-        });
-        const fill = (color: [number, number, number, number]): WireRecord["ops"][number] => ({
-          op: "fill",
-          path: 0,
-          evenOdd: false,
-          paint: { kind: "solid", color },
-        });
-        const glass = glassCardPage().card.ops.find((op) => op.op === "glass");
-        if (!glass) throw new Error("the card has no glass");
-        const smallGlass = (x: number, y: number, w: number, h: number) =>
-          rect(
-            x,
-            y,
-            w,
-            h,
-            [fill([1, 1, 1, 0.23]), { ...glass, refraction: 81, intensity: 71, depth: 4 }],
-            0,
-            14,
-          );
-        const blur = { op: "backgroundBlur", paths: [0], evenOdd: false, radius: 6 } as const;
-        list.set(1, ROOT, rect(0, 0, 480, 320, [fill([0.96, 0.92, 0.89, 1])]));
+        const blur = blurOp(6);
+        list.set(1, ROOT, wireRect(0, 0, 480, 320, [solidFill([0.96, 0.92, 0.89, 1])]));
         for (let i = 0; i < 12; i++)
-          list.set(10 + i, ROOT, rect(31 * i, 0, 8, 320, [fill([0.08, 0.31, 0.77, 0.8])]));
-        list.set(2, ROOT, rect(14, 70, 21, 48, [fill([0.94, 0.19, 0.2, 1])]));
+          list.set(10 + i, ROOT, wireRect(31 * i, 0, 8, 320, [solidFill([0.08, 0.31, 0.77, 0.8])]));
+        list.set(2, ROOT, wireRect(14, 70, 21, 48, [solidFill([0.94, 0.19, 0.2, 1])]));
         if (kind === "dense") {
           for (let i = 0; i < 36; i++) {
             list.set(
               100 + i,
               ROOT,
-              rect(142 + (i % 6) * 16, 54 + Math.floor(i / 6) * 12, 23, 19, [
+              wireRect(142 + (i % 6) * 16, 54 + Math.floor(i / 6) * 12, 23, 19, [
                 blur,
-                fill([1, 1, 1, 0.05]),
+                solidFill([1, 1, 1, 0.05]),
               ]),
             );
           }
@@ -2165,24 +2202,37 @@ for (const build of ["browser", "webgl"] as const) {
           list.set(141, ROOT, smallGlass(221, 56, 65, 62));
         } else {
           list.set(140, ROOT, smallGlass(103, 58, 87, 72));
-          // Both put the readers' own extents over the drag: hidden, or under a clip far away.
-          const [x, y] = kind === "hidden" ? [70, 35] : [400, 20];
+          // Each puts the readers' own extents over the drag. A clip or a mask sits far away.
+          const [x, y] = kind === "clipped" ? [400, 20] : [70, 35];
+          const children: WireRecord["ops"] = [{ op: "children" }];
           list.set(
             99,
             ROOT,
-            kind === "hidden"
-              ? rect(x, y, 200, 160, [{ op: "children" }], FLAG.hidden)
-              : rect(x, y, 60, 40, [
+            kind === "clipped"
+              ? wireRect(x, y, 60, 40, [
                   { op: "clip", path: 0, evenOdd: false },
-                  { op: "children" },
+                  ...children,
                   { op: "unclip" },
-                ]),
+                ])
+              : wireRect(x, y, 200, 160, children, {
+                  flags: kind === "hidden" ? FLAG.hidden : 0,
+                  opacity: kind === "transparent" ? 0 : 1,
+                }),
           );
+          if (kind === "masked")
+            list.set(
+              98,
+              99,
+              wireRect(150, 0, 15, 16, [solidFill([1, 1, 1, 1])], {
+                flags: FLAG.mask,
+                mask: MASK.alpha,
+              }),
+            );
           for (let i = 0; i < 36; i++) {
             list.set(
               100 + i,
               99,
-              rect(94 - x + (i % 6) * 9, 65 - y + Math.floor(i / 6) * 5, 36, 24, [blur]),
+              wireRect(94 - x + (i % 6) * 9, 65 - y + Math.floor(i / 6) * 5, 36, 24, [blur]),
             );
           }
         }
@@ -2195,11 +2245,6 @@ for (const build of ["browser", "webgl"] as const) {
                 ...Array.from({ length: 12 }, (_, i) => (i < 8 ? 149 + 5 * i : 85 - 6 * (i - 8))),
               ]
             : Array.from({ length: 12 }, (_, i) => 84 + 5 * i);
-        const patches = positions.map((x, k) => {
-          const patch = new ListWriter(k + 1, k + 2);
-          patch.transform(2, [1, 0, 0, 1, x, 70]);
-          return [...patch.finish()];
-        });
         const view: ReplayView = { size: [480, 320], zoom: 1, x: 0, y: 0, dpr: 1 };
         // Stripes far below and right of the drag and its readers.
         const far: [number, number, number, number] = [300, 200, 45, 100];
@@ -2207,7 +2252,7 @@ for (const build of ["browser", "webgl"] as const) {
           page,
           build,
           [...list.finish()],
-          patches,
+          movesOf(2, positions, 70),
           view,
           undefined,
           far,
@@ -2226,6 +2271,178 @@ for (const build of ["browser", "webgl"] as const) {
         expect(release.error, details).toBeLessThanOrEqual(2);
       });
     }
+
+    test("coarse readers never cut a neighbouring lens", async ({ page }) => {
+      // The review of #394 (re-check 3, P1): widening the coarse copy once, to the readers the
+      // damage touched, cut lens B where lens A ends (x 274/275), part coarse, part exact. The
+      // copy now takes in every reader it reaches until none is cut, so each lens is coarse
+      // throughout or untouched, and a lens out of reach stays exact.
+      test.setTimeout(240_000);
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      list.set(1, ROOT, wireRect(0, 0, 480, 320, [solidFill([0.92, 0.87, 0.75, 1])]));
+      for (let i = 0; i < 24; i++) {
+        list.set(
+          10 + i,
+          ROOT,
+          wireRect(20 * i, 0, 8, 320, [solidFill(i % 2 ? [0.1, 0.2, 0.8, 1] : [0.9, 0.2, 0.1, 1])]),
+        );
+      }
+      list.set(
+        100,
+        ROOT,
+        wireRect(
+          162,
+          82,
+          72,
+          52,
+          Array.from({ length: 24 }, () => blurOp(8)),
+        ),
+      );
+      list.set(101, ROOT, smallGlass(182, 65, 93, 92));
+      list.set(102, ROOT, smallGlass(257, 81, 100, 83));
+      list.set(103, ROOT, smallGlass(390, 200, 64, 64));
+      list.set(2, ROOT, wireRect(18, 89, 21, 42, [solidFill([0.99, 0.8, 0.07, 1])]));
+      const view: ReplayView = { size: [480, 320], zoom: 1, x: 0, y: 0, dpr: 1 };
+      // Inside lens B, and inside the lens out of reach.
+      const lensB: [number, number, number, number] = [262, 86, 90, 73];
+      const far: [number, number, number, number] = [395, 205, 54, 54];
+      const { frames, release } = await replayEdits(
+        page,
+        build,
+        [...list.finish()],
+        movesOf(2, [21, 27, 182, 186, 191, 29, 37], 89),
+        view,
+        undefined,
+        far,
+        lensB,
+      );
+      const details = JSON.stringify({ frames, release });
+      for (const frame of frames) {
+        expect(frame.held, details).toBe(false);
+        expect(frame.farError, details).toBe(0);
+        if (frame.exact) expect(frame.error, details).toBeLessThanOrEqual(2);
+        // No seam: lens B's columns all match the exact picture, or none does.
+        expect(Math.min(...frame.lens), details).toBeLessThanOrEqual(3);
+      }
+      expect(
+        frames.some((frame) => !frame.exact),
+        details,
+      ).toBe(true);
+      expect(release.exact, details).toBe(true);
+      expect(release.error, details).toBeLessThanOrEqual(2);
+    });
+
+    test("one slow repair doesn't keep later drags coarse", async ({ page }) => {
+      // The review of #394 (re-check 3, P2): one 145 ms repair (a GC pause, a driver stall)
+      // made the estimate keep that gesture and the next two coarse. A sample now moves the
+      // estimate by half at most, and a coarse gesture leaves the next one free to measure.
+      test.skip(build !== "webgl", "the delay is injected into WebGL2 calls");
+      test.setTimeout(240_000);
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      list.set(1, ROOT, wireRect(0, 0, 480, 320, [solidFill([0.92, 0.87, 0.75, 1])]));
+      for (let i = 0; i < 24; i++) {
+        list.set(
+          10 + i,
+          ROOT,
+          wireRect(20 * i, 0, 8, 320, [solidFill(i % 2 ? [0.1, 0.2, 0.8, 1] : [0.9, 0.2, 0.1, 1])]),
+        );
+      }
+      list.set(2, ROOT, wireRect(95, 91, 18, 35, [solidFill([0.99, 0.8, 0.07, 1])]));
+      list.set(120, ROOT, smallGlass(105, 80, 66, 64));
+      // Slow on the first move, on every move, then on none.
+      const gestures = [
+        { slow: "first", patches: movesOf(2, [108, 111, 114, 117, 120, 123], 91, 1) },
+        { slow: "every", patches: movesOf(2, [120, 117, 114, 111, 108, 105, 102, 99], 91, 7) },
+        { slow: "none", patches: movesOf(2, [102, 105, 108, 111], 91, 15) },
+      ];
+      await openEngine(page, build);
+      const result = await page.evaluate(
+        async ({ list, gestures }) => {
+          let [slow, injected] = [false, 0];
+          const proto = WebGL2RenderingContext.prototype as unknown as Record<
+            string,
+            (...args: unknown[]) => unknown
+          >;
+          for (const name of [
+            "copyTexSubImage2D",
+            "drawArrays",
+            "drawArraysInstanced",
+            "drawElements",
+            "drawElementsInstanced",
+          ]) {
+            const raw = proto[name];
+            if (!raw) continue;
+            proto[name] = function (this: unknown, ...args: unknown[]) {
+              if (slow) {
+                slow = false;
+                injected++;
+                const until = performance.now() + 145;
+                while (performance.now() < until) {}
+              }
+              return raw.apply(this, args);
+            };
+          }
+          const name = "/engine.js";
+          const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
+          await glue.default({ module_or_path: "/engine_bg.wasm" });
+          const requireOk = (out: { ok: boolean; message: string; free(): void }) => {
+            const { ok, message } = out;
+            out.free();
+            if (!ok) throw new Error(message);
+          };
+          const engine = new glue.Engine(0, 0);
+          const device = await glue.createGpu(null, 0);
+          if (!device.ok || device.backend !== "webgl2")
+            throw new Error(`no WebGL2: ${device.message}`);
+          if (!engine.attachGpu || !engine.renderGpu) throw new Error("no GPU entry points");
+          requireOk(engine.attachGpu(device));
+          device.free();
+          requireOk(engine.apply(new Uint8Array(list)));
+          const bg = new Float32Array([1, 1, 1, 1]);
+          const draw = async (moving: boolean, budget: number) => {
+            const out = engine.renderGpu?.(480, 320, 1, 0, 0, 1, bg, moving, budget, true);
+            if (!out) throw new Error("no GPU renderer");
+            const stats = { exact: out.exact, plan: out.plan, coarse: out.coarse };
+            requireOk(out);
+            await engine.gpuFinished?.();
+            return stats;
+          };
+          const settle = async () => {
+            let stats = await draw(false, 8);
+            for (let i = 0; i < 60 && !stats.exact; i++) stats = await draw(false, 8);
+            return stats;
+          };
+          try {
+            if (!(await settle()).exact) throw new Error("the drag must start exact");
+            const out = [];
+            for (const gesture of gestures) {
+              const frames = [];
+              for (const [k, patch] of gesture.patches.entries()) {
+                requireOk(engine.apply(new Uint8Array(patch)));
+                slow = gesture.slow === "every" || (gesture.slow === "first" && k === 0);
+                frames.push(await draw(true, 4));
+                slow = false;
+              }
+              out.push({ slow: gesture.slow, frames, release: await settle() });
+            }
+            return { injected, gestures: out };
+          } finally {
+            engine.free();
+          }
+        },
+        { list: [...list.finish()], gestures },
+      );
+      const details = JSON.stringify(result);
+      expect(result.injected, details).toBe(9);
+      for (const gesture of result.gestures) {
+        expect(gesture.release.exact, details).toBe(true);
+        if (gesture.slow === "every") continue;
+        for (const frame of gesture.frames)
+          expect(frame, details).toMatchObject({ exact: true, plan: 2, coarse: 0 });
+      }
+    });
 
     for (const [what, nested] of [
       ["a glass card inside a frame", "frame"],

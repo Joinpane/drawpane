@@ -890,6 +890,17 @@ pub enum Repair {
     Shown(Result<DrawStats>),
     /// The frame on screen can't be repaired: an exact whole frame is drawn instead.
     Whole,
+    /// A limit stopped the crop: the retained tiles' moving path draws the frame, never a walk of
+    /// the whole page in one call.
+    Tiles,
+}
+
+struct MotionPrefix {
+    texture: wgpu::Texture,
+    view: Affine,
+    background: [u32; 4],
+    serial: u64,
+    cut: usize,
 }
 
 /// Optional WebGPU GPU-side frame timing via `TIMESTAMP_QUERY`.
@@ -1293,6 +1304,9 @@ impl ProgressiveHaloPatch {
 const FAR_HALO_SCRATCH_SLOT: usize = 2;
 const MID_HALO_SCRATCH_SLOT: usize = 3;
 const EDGE_STRIP_SCRATCH_SLOT: usize = 4;
+/// Drag repairs' crops (`Gpu::repair_edit`): rest tiles in slot 1 don't replace an ordinary one
+/// between gestures.
+const REPAIR_SCRATCH_SLOT: usize = 5;
 const SOFTWARE_FILTER_PIXELS: usize = 512 * 1024;
 const HARDWARE_HALO_RENDER_MAX_SIDE: u32 = 4096;
 const HARDWARE_HALO_RENDER_MAX_PIXELS: usize = 12_000_000;
@@ -1802,10 +1816,9 @@ pub enum ComputeFinish {
 /// What made the GPU's Vello renders and scene flushes, counted from the device's start (for
 /// profiling: `Engine::gpuCounters`). `renders` by purpose: scene flush, glass mask batch, blur
 /// reader clip, backdrop blur, scope composite clip, reader clip, reader glass, shadow cache,
-/// shadow, reduced shadow, other. `flushes` by cause (`Gpu::flush_why`): unknown, motion prefix
-/// (retired), halo strip, whole frame, direct tile end, pause, slot tile end, blur reader,
-/// backdrop snapshot, target change, glass, isolation push, post effects, isolation pop, shadow
-/// memory.
+/// shadow, reduced shadow, other. `flushes` by cause (`Gpu::flush_why`): unknown, motion prefix,
+/// halo strip, whole frame, direct tile end, pause, slot tile end, blur reader, backdrop snapshot,
+/// target change, glass, isolation push, post effects, isolation pop, shadow memory.
 #[derive(Clone, Copy, Default)]
 pub struct GpuCounters {
     pub renders: [u32; 11],
@@ -1882,8 +1895,8 @@ pub struct Gpu {
     /// This gesture's repairs draw readers coarsely: one went past `REPAIR_FRAME_MS`, and
     /// switching back and forth would read as flicker.
     repair_soft: bool,
-    /// The size of the last repair's crop (`Gpu::repair_edit`).
-    repair_crop: (u32, u32),
+    /// A repair ran in this gesture (`Gpu::repair_edit`).
+    repair_gesture: bool,
     /// Calls in a row a repair waited on the GPU.
     repair_behind: u8,
     /// Tiles a held retained camera already refused because no slot could hold the
@@ -1927,10 +1940,11 @@ pub struct Gpu {
     /// non-reader and coarse tiles, slot 1 caches the haloed (`TILE + 2 * halo`) or whole-frame target,
     /// slots 2 and 3 cache the far and mid reader-halo replay targets separately to avoid thrashing,
     /// and slot 4 holds transient fractional clip edge strips (destroyed right after the frame).
-    scratches: [Option<ScratchTile>; 5],
+    scratches: [Option<ScratchTile>; 6],
     halo_reader_planes: [[Option<PlainTex>; 3]; 2],
     halo_prefix_pool: Vec<HaloPatch>,
     active_scratch: usize,
+    motion_prefix: Option<MotionPrefix>,
     compositor: Option<Compositor>,
     diamond: Option<DiamondPipeline>,
     /// The frame shown: what it was drawn for, so the next may stand on it.
@@ -2861,7 +2875,7 @@ impl Gpu {
             image_refined: false,
             repair_ms_per_pass: REPAIR_MS_PER_PASS,
             repair_soft: false,
-            repair_crop: (0, 0),
+            repair_gesture: false,
             repair_behind: 0,
             retained_refused: HashSet::new(),
             retained_refused_at: None,
@@ -2882,10 +2896,11 @@ impl Gpu {
             tiles: TileCache::new(TILE, 0),
             pages: Vec::new(),
             page_side: crate::tiles::DEFAULT_PAGE_SIDE.min(device_limits.max_texture_dimension_2d),
-            scratches: [None, None, None, None, None],
+            scratches: [None, None, None, None, None, None],
             halo_reader_planes: [[None, None, None], [None, None, None]],
             halo_prefix_pool: Vec::new(),
             active_scratch: 0,
+            motion_prefix: None,
             compositor: None,
             diamond: None,
             last: None,
@@ -3205,7 +3220,12 @@ impl Gpu {
                 if let Some(t) = self.readers.halo_border_src.take() {
                     self.readers.retire(t.texture);
                 }
-                for slot in [FAR_HALO_SCRATCH_SLOT, MID_HALO_SCRATCH_SLOT, EDGE_STRIP_SCRATCH_SLOT] {
+                for slot in [
+                    FAR_HALO_SCRATCH_SLOT,
+                    MID_HALO_SCRATCH_SLOT,
+                    EDGE_STRIP_SCRATCH_SLOT,
+                    REPAIR_SCRATCH_SLOT,
+                ] {
                     if (self.active.is_none() || self.active_scratch != slot)
                         && let Some(old) = self.scratches[slot].take()
                     {
@@ -4420,6 +4440,7 @@ impl Gpu {
         self.fit_tiles(0);
         // `forget_last` also forgets that `frames[cur]` was this page's.
         self.forget_last();
+        self.forget_motion_prefix();
         self.trim_pools(0);
         self.readers.evict_frame_scratch();
         self.blur.clear();
@@ -5509,6 +5530,11 @@ impl Gpu {
         } else {
             usize::from(!(width == TILE && height == TILE))
         };
+        self.ensure_scratch_in(slot, width, height)
+    }
+
+    /// The scratch render target of `slot`, `width` × `height`, made active.
+    fn ensure_scratch_in(&mut self, slot: usize, width: u32, height: u32) -> Result<()> {
         if self.scratches[slot]
             .as_ref()
             .is_some_and(|s| s.width == width && s.height == height)
@@ -5571,6 +5597,81 @@ impl Gpu {
         self.active_scratch = slot;
         self.bytes = self.bytes - freed + bytes;
         Ok(())
+    }
+
+    /// Discards the prefix when ordinary paint can have changed, or the gesture settles.
+    pub fn forget_motion_prefix(&mut self) {
+        if let Some(prefix) = self.motion_prefix.take() {
+            self.bytes -= prefix.texture.width() as usize * prefix.texture.height() as usize * 4;
+            prefix.texture.destroy();
+        }
+    }
+
+    fn prepare_motion_prefix(
+        &mut self,
+        store: &Store,
+        frame: &Frame,
+        background: [u32; 4],
+        (serial, cut): (u64, usize),
+        verbs: &mut usize,
+        stats: &mut DrawStats,
+    ) -> Result<Option<Split>> {
+        let active = self.active.as_ref().expect("whole-frame draw");
+        let (width, height) = (active.width, active.height);
+        let target = self.root_plane(false)?.0.clone();
+        let mut split = Split {
+            pass: Pass::Below,
+            parent: crate::store::ROOT,
+            first: cut,
+            last: cut - 1,
+            path: Vec::new(),
+        };
+        let reuse = self.motion_prefix.as_ref().is_some_and(|p| {
+            p.serial == serial
+                && p.cut == cut
+                && p.view == frame.view
+                && p.background == background
+                && (p.texture.width(), p.texture.height()) == (width, height)
+        });
+        if !reuse {
+            self.forget_motion_prefix();
+            let bytes = width as usize * height as usize * 4;
+            if self.reserve(bytes, 0, "motion prefix").is_err() {
+                return Ok(None);
+            }
+            let cached = texture(
+                &self.device,
+                width,
+                height,
+                wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                "motion prefix",
+            );
+            self.bytes += bytes;
+            self.motion_prefix = Some(MotionPrefix {
+                texture: cached,
+                view: frame.view,
+                background,
+                serial,
+                cut,
+            });
+            let s = exec::draw_split(store, self, frame, &store.limits, verbs, &split, false)?;
+            stats.add(&s);
+            self.flush_why = 1;
+            self.flush_scene_gpu(true)?;
+            self.scene.reset();
+            let mut encoder = self.take_encoder("cache motion prefix");
+            let cached = &self.motion_prefix.as_ref().expect("cached prefix").texture;
+            copy_rect(&mut encoder, &target, cached, (0, 0), (0, 0), (width, height));
+            self.stash_encoder(encoder);
+        } else {
+            let mut encoder = self.take_encoder("restore motion prefix");
+            let cached = &self.motion_prefix.as_ref().expect("cached prefix").texture;
+            copy_rect(&mut encoder, cached, &target, (0, 0), (0, 0), (width, height));
+            self.stash_encoder(encoder);
+            self.active.as_mut().expect("whole-frame draw").needs_clear = false;
+        }
+        split.pass = Pass::Above;
+        Ok(Some(split))
     }
 
     /// Rasterizes independent shape coverage together before walking the paint stack.
@@ -6616,6 +6717,7 @@ impl Gpu {
                             pending.background,
                             generation,
                             false,
+                            None,
                             samples,
                             true,
                         )
@@ -6717,7 +6819,8 @@ impl Gpu {
                             },
                         }
                     };
-                    match self.begin_whole_pass(store, &scaled, pending.background, generation, true, None, true) {
+                    match self.begin_whole_pass(store, &scaled, pending.background, generation, true, None, None, true)
+                    {
                         Ok(WholeStart::Unchanged(stats)) => return Ok(Some(stats)),
                         Ok(WholeStart::Pass(mut pass)) => {
                             pass.size = size;
@@ -6804,6 +6907,7 @@ impl Gpu {
         background: [f32; 4],
         generation: u64,
         moving: bool,
+        prefix: Option<(u64, usize)>,
         halo_plan: Option<&ViewportHaloPlan>,
         wide_plan: Option<&halo::WideBlurPlan>,
     ) -> Result<DrawStats> {
@@ -6827,7 +6931,15 @@ impl Gpu {
                 let mut wide_stats = DrawStats::default();
                 self.step_wide_blur(store, false, &mut wide_stats)?;
             }
-            return self.draw_whole_pass(store, frame, background, generation, moving, Some(wp.residual_samples));
+            return self.draw_whole_pass(
+                store,
+                frame,
+                background,
+                generation,
+                moving,
+                prefix,
+                Some(wp.residual_samples),
+            );
         }
         self.abort_wide_blur();
         let samples = halo_plan.map(|p| p.samples);
@@ -6852,7 +6964,7 @@ impl Gpu {
         let result = if skip_native_whole {
             Err(EngineError::limit("padded reader view exceeds whole-frame budget"))
         } else {
-            self.draw_whole_pass(store, frame, background, generation, moving, samples)
+            self.draw_whole_pass(store, frame, background, generation, moving, prefix, samples)
         };
         let Some(plan) = halo_plan.filter(|p| p.use_coarse_halo) else {
             return result;
@@ -6919,7 +7031,7 @@ impl Gpu {
                 size: (sw, sh),
                 captured: None,
             });
-            let res = self.draw_whole_pass(store, &strip_frame, background, generation, false, None);
+            let res = self.draw_whole_pass(store, &strip_frame, background, generation, false, None, None);
             let cap = self.reader_halo.as_mut().expect("reader halo").strip_capture.take();
             match res {
                 Ok(_) => {
@@ -7171,7 +7283,7 @@ impl Gpu {
             is_far,
         });
         self.swap_halo_reader_planes(is_far);
-        match self.begin_whole_pass(store, &coarse, background, generation, false, None, false) {
+        match self.begin_whole_pass(store, &coarse, background, generation, false, None, None, false) {
             Ok(WholeStart::Pass(pass)) => Ok((pass, render_divisor, failed_strips)),
             Ok(WholeStart::Unchanged(_)) => unreachable!("a capturing halo tier always draws"),
             Err(e) => {
@@ -7453,6 +7565,7 @@ impl Gpu {
                                 run.background,
                                 run.generation,
                                 run.moving,
+                                None,
                                 samples,
                                 allow_yield,
                             )? {
@@ -7739,6 +7852,7 @@ impl Gpu {
             build.background,
             build.inputs.generation,
             false,
+            None,
             None,
             false,
         ) {
@@ -8521,12 +8635,14 @@ impl Gpu {
         background: [f32; 4],
         generation: u64,
         moving: bool,
+        prefix: Option<(u64, usize)>,
         samples: Option<IRect>,
     ) -> Result<DrawStats> {
-        let mut pass = match self.begin_whole_pass(store, frame, background, generation, moving, samples, false)? {
-            WholeStart::Unchanged(stats) => return Ok(stats),
-            WholeStart::Pass(pass) => pass,
-        };
+        let mut pass =
+            match self.begin_whole_pass(store, frame, background, generation, moving, prefix, samples, false)? {
+                WholeStart::Unchanged(stats) => return Ok(stats),
+                WholeStart::Pass(pass) => pass,
+            };
         self.walk_whole_pass(store, &mut pass, false)?;
         self.finish_whole_pass(pass, generation)
     }
@@ -8543,6 +8659,7 @@ impl Gpu {
         background: [f32; 4],
         generation: u64,
         moving: bool,
+        prefix: Option<(u64, usize)>,
         samples: Option<IRect>,
         scratch_target: bool,
     ) -> Result<WholeStart> {
@@ -8597,6 +8714,9 @@ impl Gpu {
         if !capturing && padded.is_none() {
             self.ensure_frame(dst, width, height)?;
         }
+        if prefix.is_none() {
+            self.forget_motion_prefix();
+        }
         if store.readers().is_empty() && !store.has_context() && self.readers.bytes() > 0 {
             self.readers.evict_frame_scratch();
         }
@@ -8648,15 +8768,25 @@ impl Gpu {
             moving,
         );
         let limits = store.limits;
-        let verbs = limits.frame_verbs;
-        let split = Split::all();
-        if !moving
-            && self.reader_halo.is_none()
-            && let Err(e) = self.prepare_glass_masks(store, &whole)
-        {
-            self.discard_draw();
-            return Err(e);
-        }
+        let mut verbs = limits.frame_verbs;
+        let split = match prefix {
+            Some(prefix) => self.prepare_motion_prefix(store, &whole, bg_bits, prefix, &mut verbs, &mut stats),
+            None => {
+                if moving || self.reader_halo.is_some() {
+                    Ok(None)
+                } else {
+                    self.prepare_glass_masks(store, &whole).map(|()| None)
+                }
+            }
+        };
+        let split = match split {
+            Ok(split) => split.unwrap_or_else(Split::all),
+            Err(e) => {
+                self.forget_motion_prefix();
+                self.discard_draw();
+                return Err(e);
+            }
+        };
         Ok(WholeStart::Pass(Box::new(WholePass {
             whole,
             size: (width, height),
@@ -8702,6 +8832,7 @@ impl Gpu {
         );
         match outcome {
             Err(e) => {
+                self.forget_motion_prefix();
                 self.discard_draw();
                 Err(e)
             }
@@ -8798,12 +8929,12 @@ impl Gpu {
     /// frame, so the repair is published in one presentation, and pixels outside the changes
     /// stay the ones on screen. With settled readers when the frame shown is exact and the
     /// repair fits `REPAIR_FRAME_MS`, and the result is exact. Else the gesture's repairs draw
-    /// readers coarsely, widened to the whole readers they touch, and nothing is marked exact
-    /// until the rest pipeline draws it so (an exact whole frame instead, `Repair::Whole`, when
-    /// the frame shown is inexact and that fits). While the GPU is still drawing earlier frames
-    /// the frame on screen stays and the changes wait for the next call. None when the camera
-    /// or size moved, the frame on screen can't be proved current, or a limit stops the crop:
-    /// the moving path draws it.
+    /// readers coarsely, taking in the whole of every reader they reach, and nothing is marked
+    /// exact until the rest pipeline draws it so (an exact whole frame instead, `Repair::Whole`,
+    /// when the frame shown is inexact and that fits). While the GPU is still drawing earlier
+    /// frames the frame on screen stays and the changes wait for the next call. `Repair::Tiles`
+    /// when a limit stops the crop. None when the camera or size moved or the frame on screen
+    /// can't be proved current: the moving path draws it.
     #[allow(clippy::too_many_arguments)]
     pub fn repair_edit(
         &mut self,
@@ -8885,41 +9016,60 @@ impl Gpu {
         let (_, grid) = crate::tiles::Level::of(view)?;
         let snap = |v: i32, g: i64| v - (i64::from(v) - g).rem_euclid(REPAIR_ALIGN) as i32;
         let step = REPAIR_ALIGN as u32;
-        let (mut passes, mut halo, mut x0, mut y0, mut need) = (0, 0, 0, 0, (0, 0));
+        // The crops share their slot's scratch target: a new size reallocates it and the readers'
+        // targets, a GPU stall on WebGL2. One grows by a quarter at a time, up to the padded view,
+        // and shrinks only once it is past twice what's needed.
+        let last = self.scratches[REPAIR_SCRATCH_SLOT]
+            .as_ref()
+            .map_or((0, 0), |s| (s.width, s.height));
+        let max_tex = self.max_texture_2d;
+        let fit = |need: u32, last: u32, side: u32, halo: i32| {
+            let cap = (side + 2 * halo as u32).next_multiple_of(step) + step;
+            if last >= need && last <= need.saturating_mul(2) && last <= cap {
+                last
+            } else {
+                (need + need / 4).next_multiple_of(step).min(cap).min(max_tex).max(need)
+            }
+        };
+        let (mut passes, mut generic, mut x0, mut y0, mut need, mut cw, mut ch) = (0, false, 0, 0, (0, 0), 0, 0);
         for widen in [false, true] {
             if widen {
                 if !self.repair_soft {
                     break;
                 }
-                // Coarse readers are widened to the whole readers the damage touches, so no
-                // lens shows a seam between the two.
-                if let (_, Some(r)) = store.effects_in(view, rect(damage)) {
+                // Coarse readers take in the whole of every reader the copy reaches, again until
+                // none is cut: a lens is coarse throughout or keeps the pixels on screen.
+                while let (_, Some(r), _) = store.effects_in(view, rect(damage)) {
                     let r = device(r);
-                    damage = IRect {
+                    let grown = IRect {
                         x0: damage.x0.min(r.x0),
                         y0: damage.y0.min(r.y0),
                         x1: damage.x1.max(r.x1),
                         y1: damage.y1.max(r.y1),
                     };
+                    if grown == damage {
+                        break;
+                    }
+                    damage = grown;
                 }
             }
-            halo = halo_for(rect(damage))?;
+            let halo = halo_for(rect(damage))?;
             (x0, y0) = (snap(damage.x0 - halo, grid.0), snap(damage.y0 - halo, grid.1));
             need = ((damage.x1 + halo - x0) as u32, (damage.y1 + halo - y0) as u32);
+            (cw, ch) = (fit(need.0, last.0, size.0, halo), fit(need.1, last.1, size.1, halo));
+            // Priced over what the walk replays: the whole crop, spare room included.
+            (passes, _, generic) = store.effects_in(
+                view,
+                Rect::new(
+                    f64::from(x0),
+                    f64::from(y0),
+                    f64::from(x0) + f64::from(cw),
+                    f64::from(y0) + f64::from(ch),
+                ),
+            );
             if self.repair_soft {
                 continue;
             }
-            passes = store
-                .effects_in(
-                    view,
-                    Rect::new(
-                        f64::from(x0),
-                        f64::from(y0),
-                        f64::from(x0) + f64::from(need.0),
-                        f64::from(y0) + f64::from(need.1),
-                    ),
-                )
-                .0;
             if !shown.2 {
                 // A crop over an inexact frame can't be exact. A whole frame can, if it fits.
                 let view_rect = Rect::new(0.0, 0.0, f64::from(size.0), f64::from(size.1));
@@ -8932,25 +9082,14 @@ impl Gpu {
             }
         }
         let soft = self.repair_soft;
-        // The crops of one gesture share a scratch target: a new size reallocates it and the
-        // readers' targets, a GPU stall on WebGL2. One grows by a quarter at a time, up to the
-        // padded view, and shrinks only once it is past twice what's needed.
-        let fit = |need: u32, last: u32, side: u32| {
-            let cap = (side + 2 * halo as u32).next_multiple_of(step) + step;
-            if last >= need && last <= need.saturating_mul(2) && last <= cap {
-                last
+        // A limit stops the crop without drawing anything: the retained tiles' moving path.
+        let refused = |e: EngineError| {
+            Some(if e.code == ErrorCode::Limit {
+                Repair::Tiles
             } else {
-                (need + need / 4)
-                    .next_multiple_of(step)
-                    .min(cap)
-                    .min(self.max_texture_2d)
-                    .max(need)
-            }
+                Repair::Shown(Err(e))
+            })
         };
-        let (mut cw, mut ch) = (
-            fit(need.0, self.repair_crop.0, size.0),
-            fit(need.1, self.repair_crop.1, size.1),
-        );
         self.abort_pending_tile();
         self.abort_pending_whole();
         self.pass_budget = None;
@@ -8965,19 +9104,18 @@ impl Gpu {
         let dst = self.next_frame();
         let mut ready = self
             .ensure_frame(dst, size.0, size.1)
-            .and_then(|()| self.ensure_scratch_size(cw, ch));
+            .and_then(|()| self.ensure_scratch_in(REPAIR_SCRATCH_SLOT, cw, ch));
         if ready.as_ref().is_err_and(|e| e.code == ErrorCode::Limit) && (cw, ch) != need {
             // The spare room doesn't fit the memory budget: the crop alone may.
             (cw, ch) = need;
             ready = self
                 .ensure_frame(dst, size.0, size.1)
-                .and_then(|()| self.ensure_scratch_size(cw, ch));
+                .and_then(|()| self.ensure_scratch_in(REPAIR_SCRATCH_SLOT, cw, ch));
         }
-        match ready {
-            Err(e) if e.code == ErrorCode::Limit => return None,
-            Err(e) => return Some(Repair::Shown(Err(e))),
-            Ok(()) => self.repair_crop = (cw, ch),
+        if let Err(e) = ready {
+            return refused(e);
         }
+        self.repair_gesture = true;
         let crop = Frame {
             width: cw as u16,
             height: ch as u16,
@@ -9001,16 +9139,8 @@ impl Gpu {
         let (sx, sy) = (damage.x0 - x0, damage.y0 - y0);
         let (dw, dh) = damage.size();
         // Only the damage is copied back: glass draws no further, and lenses wholly in the apron
-        // are skipped, unless a generic read could sample glass output there.
-        let glass_area = (!store.readers().iter().any(|id| {
-            store.nodes.get(id).is_some_and(|n| {
-                n.record
-                    .ops
-                    .iter()
-                    .any(|op| matches!(op, crate::record::Op::Read { .. }))
-            })
-        }))
-        .then_some(IRect {
+        // are skipped, unless a generic read in the crop could sample glass output there.
+        let glass_area = (!generic).then_some(IRect {
             x0: sx,
             y0: sy,
             x1: sx + dw as i32,
@@ -9020,7 +9150,7 @@ impl Gpu {
         // Glass masks are packed and rasterized together, as tiles and whole frames do.
         if !soft && let Err(e) = self.prepare_glass_masks(store, &crop) {
             self.discard_draw();
-            return (e.code != ErrorCode::Limit).then_some(Repair::Shown(Err(e)));
+            return refused(e);
         }
         let mut encoder = self.take_encoder("repair base");
         copy_rect(
@@ -9037,7 +9167,7 @@ impl Gpu {
             Ok(stats) => stats,
             Err(e) => {
                 self.discard_draw();
-                return (e.code != ErrorCode::Limit).then_some(Repair::Shown(Err(e)));
+                return refused(e);
             }
         };
         let copy = (
@@ -9046,9 +9176,10 @@ impl Gpu {
             (sx as u32, sy as u32),
             (damage.x0 as u32, damage.y0 as u32, dw, dh),
         );
+        // It discards the draw when it fails: `cur` stays, and nothing is marked exact.
         let active = match self.finish_scratch_to_frame(Some(copy), 3, None) {
             Ok(active) => active,
-            Err(e) => return Some(Repair::Shown(Err(e))),
+            Err(e) => return refused(e),
         };
         // Exact only over an exact frame, with settled readers and nothing reduced.
         let exact = shown.2 && !soft && stats.exact() && active.total_reduced == 0;
@@ -9056,7 +9187,8 @@ impl Gpu {
         active.record_into(&mut stats, ms);
         self.repair_behind = 0;
         if !soft && passes >= 8 {
-            let per_pass = (ms - REPAIR_BASE_MS).max(0.0) / f64::from(passes);
+            // One slow call (a GC pause, a driver stall) moves the estimate by half at most.
+            let per_pass = ((ms - REPAIR_BASE_MS).max(0.0) / f64::from(passes)).min(3.0 * self.repair_ms_per_pass);
             self.repair_ms_per_pass = (0.75 * self.repair_ms_per_pass + 0.25 * per_pass).clamp(0.01, 5.0);
         }
         stats.exact = exact;
@@ -9438,6 +9570,7 @@ impl Gpu {
             self.last_compute_used = false;
             self.gates_off_screen();
         }
+        self.forget_motion_prefix();
         if self.pending_tile.is_none() {
             self.readers.drop_glass_mask_atlas();
             if store.readers().is_empty() && !store.has_context() && self.readers.bytes() > 0 {
@@ -10417,19 +10550,20 @@ impl Gpu {
             self.input_view = Some(at);
         }
         // A gesture that repaired ends: its coarse choice ends with it, its estimate decays
-        // toward the default, and a crop's scratch target past a megapixel goes.
-        if !moving && (self.repair_soft || self.repair_crop != (0, 0)) {
-            self.repair_soft = false;
-            self.repair_behind = 0;
-            self.repair_ms_per_pass = 0.5 * (self.repair_ms_per_pass + REPAIR_MS_PER_PASS);
-            if let Some(old) =
-                self.scratches[1].take_if(|s| (s.width, s.height) == self.repair_crop && s.width * s.height > 1 << 20)
-            {
+        // toward the default (or starts over, so a coarse gesture leaves the next one free to
+        // measure), and a crop's scratch target past a megapixel goes.
+        if !moving && (self.repair_soft || self.repair_gesture) {
+            self.repair_ms_per_pass = if self.repair_soft {
+                REPAIR_MS_PER_PASS
+            } else {
+                0.5 * (self.repair_ms_per_pass + REPAIR_MS_PER_PASS)
+            };
+            (self.repair_soft, self.repair_gesture, self.repair_behind) = (false, false, 0);
+            if let Some(old) = self.scratches[REPAIR_SCRATCH_SLOT].take_if(|s| s.width * s.height > 1 << 20) {
                 self.bytes -= Self::frame_bytes(old.width, old.height) * 2;
                 old.texture.destroy();
                 self.readers.clear_frame_targets();
             }
-            self.repair_crop = (0, 0);
         }
     }
 

@@ -19,7 +19,7 @@ const BUDGETS = {
   worker: 400 * 1000,
   browser: 1000 * 1000,
   compute: 1000 * 1000,
-  webgl: 1475 * 1000,
+  webgl: 1476 * 1000,
   decoder: 200 * 1000,
 };
 

@@ -556,6 +556,11 @@ impl Engine {
                 g.tiles.note_repair(&repair);
                 g.image_refined |= !soft.is_empty();
             }
+            if full
+                || drag_parts && at.is_none_or(|select| g.last().is_some_and(|last| select(last.view.as_coeffs()[0])))
+            {
+                g.forget_motion_prefix();
+            }
         }
     }
 
@@ -1876,10 +1881,9 @@ impl Engine {
         }
         // An edit while a gesture moves, at the camera the frame shown was drawn for (a drag
         // anywhere in the tree, a resize, a group following its child): only what it changed is
-        // drawn again, with settled readers (`Gpu::repair_edit`). What the repair can't draw is
-        // drawn whole and exact, never with cheaper readers; while the GPU catches up the frame
-        // on screen stays. A drag whose picture moves exactly on its own (`split`) composites
-        // its parts instead, and dense pages keep their retained tiles.
+        // drawn again, with settled readers when that fits a frame (`Gpu::repair_edit`); while
+        // the GPU catches up the frame on screen stays. A drag whose picture moves exactly on its
+        // own (`split`) composites its parts instead, and dense pages keep their retained tiles.
         let edited = self.gpu.as_ref().and_then(|g| g.shown_generation()) != Some(self.generation);
         let repair = if editor_viewport
             && options.moving
@@ -1899,15 +1903,16 @@ impl Engine {
         } else {
             None
         };
-        let exact_whole = match repair {
+        let (exact_whole, refused) = match repair {
             Some(crate::gpu::Repair::Shown(result)) => {
                 if result.as_ref().is_ok_and(|stats| stats.presented) {
                     self.drag_frame_presented(view);
                 }
                 return result;
             }
-            Some(crate::gpu::Repair::Whole) => true,
-            None => false,
+            Some(crate::gpu::Repair::Whole) => (true, false),
+            Some(crate::gpu::Repair::Tiles) => (false, true),
+            None => (false, false),
         };
         // What the repair can't draw is planned and drawn as at rest: settled readers, its
         // aprons and wide plans, never the moving path's cheaper ones.
@@ -1915,8 +1920,10 @@ impl Engine {
             moving: options.moving && !exact_whole,
             ..options
         };
+        // A crop a limit stopped keeps to the retained tiles: a whole walk would need more still.
         let simple_reader_drag = exact_whole
-            || options.moving
+            || !refused
+                && options.moving
                 && drag.as_ref().is_some_and(|d| d.split.is_none())
                 && self.store.nodes.len() <= REPAIR_RECORDS;
         let composite_only = options.budget_ms < 0.0;
@@ -2053,6 +2060,25 @@ impl Engine {
                 y1: height as i32,
             },
         };
+        let prefix = if simple_reader_drag && !exact_whole && options.budget_ms > 0.0 {
+            self.dragging.as_ref().and_then(|d| {
+                let kids = &self.store.nodes.get(&crate::store::ROOT)?.children;
+                // The prefix must end at a root sibling boundary before every edited
+                // record and before any effect can require a live backdrop plane.
+                if self.store.has_context() || kids.iter().any(|id| self.store.nodes[id].record.is_mask()) {
+                    return None;
+                }
+                if !d.ids.iter().all(|id| kids.contains(id)) {
+                    return None;
+                }
+                let cut = kids
+                    .iter()
+                    .position(|id| d.ids.contains(id) || self.store.subtree_has_pass(*id))?;
+                (cut != 0).then_some((d.serial, cut))
+            })
+        } else {
+            None
+        };
         let gpu = self
             .gpu
             .as_mut()
@@ -2069,15 +2095,23 @@ impl Engine {
             && (halo_opt != Some(0) || wide_plan.is_some())
             && (options.budget_ms == 0.0 || simple_reader_drag);
         let whole_stats = if whole {
-            let result = gpu.render_whole(
-                &self.store,
-                &frame,
-                background,
-                self.generation,
-                options.moving,
-                halo_plan.as_ref(),
-                wide_plan.as_ref(),
-            );
+            // A limit with the cached prefix is tried again without it.
+            let mut prefix = prefix;
+            let result = loop {
+                let result = gpu.render_whole(
+                    &self.store,
+                    &frame,
+                    background,
+                    self.generation,
+                    options.moving,
+                    prefix,
+                    halo_plan.as_ref(),
+                    wide_plan.as_ref(),
+                );
+                if prefix.take().is_none() || !result.as_ref().is_err_and(|e| e.code == ErrorCode::Limit) {
+                    break result;
+                }
+            };
             match result {
                 Ok(stats) => Some(stats),
                 Err(e) if e.code == ErrorCode::Limit && halo_opt.is_some() => None,
@@ -2240,6 +2274,7 @@ impl Engine {
                 background,
                 self.generation,
                 options.moving,
+                None,
                 plan.as_ref(),
                 None,
             )

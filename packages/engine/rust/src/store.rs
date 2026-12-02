@@ -2096,49 +2096,78 @@ impl Store {
     }
 
     /// What drawing `rect` (device pixels under `view`) replays, for a repair's cost: the GPU
-    /// passes of the effects drawn there (backdrop readers, shadows, post effects; nothing hidden
-    /// or clipped away by an ancestor), and the union of where the backdrop readers among them
-    /// paint.
-    pub fn effects_in(&self, view: Affine, rect: Rect) -> (u32, Option<Rect>) {
-        let mut passes = 0;
-        let mut readers: Option<Rect> = None;
-        for (&id, node) in &self.nodes {
+    /// passes of the effects drawn there (backdrop readers, shadows, post effects), the union of
+    /// where the backdrop readers among them paint, and whether a generic read is among them.
+    /// Only what the paint walk draws counts:
+    /// nothing under a hidden or fully transparent layer, and only where every ancestor's clip
+    /// and every mask over it (by the mask's bounds) can show it.
+    pub fn effects_in(&self, view: Affine, rect: Rect) -> (u32, Option<Rect>, bool) {
+        let (mut passes, mut readers, mut generic) = (0, None::<Rect>, false);
+        'nodes: for (&id, node) in &self.nodes {
             let r = &node.record;
-            let n = r
-                .ops
-                .iter()
-                .map(|op| match op {
+            let (mut n, mut read) = (4 * r.post_effects.len() as u32, false);
+            for op in &r.ops {
+                n += match op {
                     Op::Glass(_) => 13,
                     Op::BackgroundBlur(_) | Op::ProgressiveBlur(_) => 5,
-                    Op::Read { .. } | Op::DropShadow { .. } | Op::InnerShadow { .. } => 2,
+                    Op::Read { .. } => {
+                        read = true;
+                        2
+                    }
+                    Op::DropShadow { .. } | Op::InnerShadow { .. } => 2,
                     _ => 0,
-                })
-                .sum::<u32>()
-                + 4 * r.post_effects.len() as u32;
-            if n == 0 || !self.drawn(id) {
-                continue;
+                };
             }
-            let Some(mut e) = self.world_extent(id) else {
+            let Some(mut e) = self.world_extent(id).filter(|_| n > 0) else {
                 continue;
             };
-            let mut at = node.parent;
-            while let Some(p) = self.nodes.get(&at).filter(|_| at != ROOT) {
-                if let Some(clip) = self.children_clip(&p.record) {
-                    e = e.intersect(self.world(at).transform_rect_bbox(clip));
+            let mut at = id;
+            while at != ROOT {
+                let Some(c) = self.nodes.get(&at) else {
+                    continue 'nodes;
+                };
+                if c.record.hidden() || c.record.opacity <= 0.0 {
+                    continue 'nodes;
                 }
-                at = p.parent;
+                let Some(p) = self.nodes.get(&c.parent) else {
+                    break;
+                };
+                if c.parent != ROOT
+                    && let Some(clip) = self.children_clip(&p.record)
+                {
+                    e = e.intersect(self.world(c.parent).transform_rect_bbox(clip));
+                }
+                // A mask covers the siblings after it, up to one that ends it.
+                let mut mask = None;
+                for s in p.children.iter().take_while(|&&s| s != at) {
+                    if let Some(m) = self.nodes.get(s).map(|m| &m.record).filter(|m| !m.hidden()) {
+                        if m.is_mask() {
+                            mask = Some(*s);
+                        } else if m.ends_mask() {
+                            mask = None;
+                        }
+                    }
+                }
+                if let Some(m) = mask
+                    .filter(|_| !c.record.ends_mask())
+                    .and_then(|m| self.world_extent(m))
+                {
+                    e = e.intersect(m);
+                }
+                at = c.parent;
             }
-            // `intersect` leaves an empty rectangle where an ancestor clips it all away.
+            // `intersect` leaves an empty rectangle where a clip or a mask hides it all.
             let d = view.transform_rect_bbox(e);
             if !(e.width() > 0.0 && e.height() > 0.0) || !overlaps(d, rect) {
                 continue;
             }
             passes += n;
+            generic |= read;
             if r.reads().is_some() {
                 readers = Some(readers.map_or(d, |u| u.union(d)));
             }
         }
-        (passes, readers)
+        (passes, readers, generic)
     }
 
     /// Where the touched records paint now, added to where they painted before.

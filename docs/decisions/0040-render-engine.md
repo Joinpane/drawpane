@@ -273,7 +273,7 @@ The rules both backends follow. Without them, two implementations could agree on
 
 ### Backdrop sampling at the viewport edge
 
-GPU editor tiles already draw page paint beyond the viewport to supply reader halos. A whole GPU editor view draws the reachable off-viewport area into full-resolution scratch and copies the viewport back. The draw uses the frame texture directly when no padding is needed. If padded scratch cannot fit, the previous clamped whole-frame draw remains available. GPU crop renders, export lists with context and CPU frames use their crop edge.
+GPU editor tiles already draw page paint beyond the viewport to supply reader halos. A whole GPU editor view draws the reachable off-viewport area into full-resolution scratch and copies the viewport back. The draw uses the frame texture directly when no padding is needed. The stationary motion prefix uses the padded view and size when it is cached. If padded scratch cannot fit, the previous clamped whole-frame draw remains available. GPU crop renders, export lists with context and CPU frames use their crop edge.
 
 On the T4 WebGL2 edge fixture, the tiled blur sampled [106, 36, 159, 255] at the viewport edge. Before padding, the whole view sampled [0, 26, 255, 255]. Padding makes the two samples match.
 
@@ -1946,6 +1946,14 @@ later can't go uncompared, and skips `measured_inradius` there as it does `Strok
 is 153 bytes gzipped in `compute` (999,107 to 998,954) and 209 in `browser`; the engine's own
 `Debug` derives cost nothing, since no format string reaches a release module. The whole
 comparison is only about 2 KB gzipped of `compute`, so the sizes stay where #352 left them.
+
+With #394 it goes from 1,475 to 1,476 KB. Its drag repair (settled glass in every drag frame, cost
+bounded, coarse readers past the bound) took the module from 1,470,550 to 1,473,606 B with the
+motion prefix cache removed to pay for it. Review then measured that cache earning its place:
+drags the repair can't take (an image still uploading) repaint all ordinary paint each frame
+without it, 1.5 to 9.0 ms per frame on SwiftShader WebGL2. Restoring it costs 1,943 B; the rest of
+the review's fixes about 460 B. 96 B came back from deriving a reader's device reach from its
+local one, and no other saving of size was found, so the module stands at 1,475,915 B.
 
 ### Measured on a T4 (three paired runs against main with #330)
 
