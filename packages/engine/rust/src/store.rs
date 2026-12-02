@@ -2115,6 +2115,44 @@ impl Store {
     /// mask by what it paints, a device pixel to spare).
     pub fn effects(&self, view: Affine) -> Vec<Effect> {
         let spare = 2.0 / view.determinant().abs().sqrt().max(1e-9);
+        // World rectangles a record's paint must fall in to show, each worked out once a call
+        // (a mask's or a clip's path can be long): `scope` maps a masked child to its mask's,
+        // `clips` a parent to its children's clip.
+        let mut covers: Vec<Rect> = Vec::new();
+        let (mut scope, mut clips) = (HashMap::<u32, usize>::new(), HashMap::<u32, usize>::new());
+        for (&id, n) in &self.nodes {
+            if let Some(clip) = self.children_clip(&n.record).filter(|_| id != ROOT) {
+                covers.push(bbox(self.world(id), clip));
+                clips.insert(id, covers.len() - 1);
+            }
+            if !self.parent_has_mask(id) {
+                continue;
+            }
+            // A mask covers the siblings after it, up to one that ends it.
+            let mut mask = None;
+            for &c in &n.children {
+                let Some(r) = self.nodes.get(&c).map(|n| &n.record).filter(|r| !r.hidden()) else {
+                    continue;
+                };
+                if r.is_mask() {
+                    // An outline mask covers its path, a picture mask what it paints.
+                    let cover = if r.is_picture_mask() {
+                        self.world_extent(c)
+                    } else {
+                        r.entry_bounds(0, &|g| self.glyphs.bounds(g))
+                            .map(|b| bbox(self.world(c), b))
+                    };
+                    mask = cover.map(|m| {
+                        covers.push(m.inflate(spare, spare));
+                        covers.len() - 1
+                    });
+                } else if r.ends_mask() {
+                    mask = None;
+                } else if let Some(i) = mask {
+                    scope.insert(c, i);
+                }
+            }
+        }
         let mut out = Vec::new();
         'nodes: for (&id, node) in &self.nodes {
             let r = &node.record;
@@ -2134,7 +2172,10 @@ impl Store {
             let Some(mut e) = self.world_extent(id).filter(|_| passes > 0 && id != ROOT) else {
                 continue;
             };
-            let (mut at, mut pad) = (id, 0.0f64);
+            // Outward, as the paint walk composites it: a mask and its parent's clip cut what
+            // shows, and then the parent's layer effects spread it (`dirty_extent`), before the
+            // next clip out.
+            let mut at = id;
             while at != ROOT {
                 let Some(c) = self.nodes.get(&at) else {
                     continue 'nodes;
@@ -2142,47 +2183,21 @@ impl Store {
                 if c.record.hidden() || c.record.opacity <= 0.0 {
                     continue 'nodes;
                 }
-                let Some(p) = self.nodes.get(&c.parent) else {
-                    break;
-                };
-                // A mask covers the siblings after it, up to one that ends it. Only a parent with a
-                // mask needs the scan, so a long list of siblings stays linear.
-                let mut mask = None;
-                let scan = if self.parent_has_mask(c.parent) {
-                    &p.children[..]
-                } else {
-                    &[]
-                };
-                for s in scan.iter().take_while(|&&s| s != at) {
-                    if let Some(m) = self.nodes.get(s).map(|m| &m.record).filter(|m| !m.hidden()) {
-                        if m.is_mask() {
-                            mask = Some(*s);
-                        } else if m.ends_mask() {
-                            mask = None;
-                        }
-                    }
+                if let Some(&i) = scope.get(&at) {
+                    e = e.intersect(covers[i]);
                 }
-                if let Some(m) = mask.filter(|_| !c.record.ends_mask()) {
-                    let mr = &self.nodes[&m].record;
-                    // An outline mask covers its path, a picture mask what it paints.
-                    let cover = if mr.is_picture_mask() {
-                        self.world_extent(m)
-                    } else {
-                        mr.entry_bounds(0, &|g| self.glyphs.bounds(g))
-                            .map(|b| bbox(self.world(m), b))
-                    };
-                    if let Some(m) = cover {
-                        e = e.intersect(m.inflate(spare, spare));
+                if c.parent != ROOT
+                    && let Some(p) = self.nodes.get(&c.parent).map(|p| &p.record)
+                {
+                    if let Some(&i) = clips.get(&c.parent) {
+                        e = e.intersect(covers[i]);
                     }
-                }
-                if c.parent != ROOT {
-                    if let Some(clip) = self.children_clip(&p.record) {
-                        e = e.intersect(bbox(self.world(c.parent), clip));
-                    }
-                    // What an enclosing layer effect spreads its result over (`dirty_extent`).
-                    pad += p.record.post_dirty_pad();
-                    if p.record.blend != 0 || (p.record.isolate() && p.record.opacity < 1.0) {
+                    let mut pad = p.post_dirty_pad();
+                    if p.blend != 0 || (p.isolate() && p.opacity < 1.0) {
                         pad = pad.max(self.bounds_and_pad(c.parent).1);
+                    }
+                    if e.width() > 0.0 && e.height() > 0.0 {
+                        e = e.inflate(pad, pad);
                     }
                 }
                 at = c.parent;
@@ -2190,7 +2205,7 @@ impl Store {
             // `intersect` leaves an empty rectangle where a clip or a mask hides it all.
             if e.width() > 0.0 && e.height() > 0.0 {
                 out.push(Effect {
-                    rect: bbox(view, e.inflate(pad, pad)),
+                    rect: bbox(view, e),
                     passes,
                     reader: r.reads().is_some(),
                     generic,

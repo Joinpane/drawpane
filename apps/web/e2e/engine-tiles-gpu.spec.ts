@@ -1226,12 +1226,26 @@ async function replayEdits(
   far: [x: number, y: number, w: number, h: number] = [0, 0, 0, 0],
   lens: [x: number, y: number, w: number, h: number] = [0, 0, 0, 0],
   band: [x: number, y: number, w: number, h: number] = [0, 0, 0, 0],
+  warp: [frame: number, read: number] = [-1, 0],
 ) {
   await openEngine(page, build);
   const expectedBackend = build === "webgl" ? "webgl2" : "webgpu";
   return page.evaluate(
-    async ({ list, patches, expectedBackend, view, image, far, lens, band }) => {
+    async ({ list, patches, expectedBackend, view, image, far, lens, band, warp }) => {
       const { dpr } = view;
+      // While the drag draws patch `warp[0]`, the clock jumps 12 ms at its `warp[1]`th read and
+      // stays ahead after: one stall, as on a busy main thread, at a chosen point of the call.
+      let [warping, reads, ahead] = [false, 0, 0];
+      if (warp[0] >= 0) {
+        const rawNow = performance.now.bind(performance);
+        Object.defineProperty(Performance.prototype, "now", {
+          configurable: true,
+          value: () => {
+            if (warping && ++reads === warp[1]) ahead = 12;
+            return rawNow() + ahead;
+          },
+        });
+      }
       const name = "/engine.js";
       const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
       await glue.default({ module_or_path: "/engine_bg.wasm" });
@@ -1356,7 +1370,9 @@ async function replayEdits(
         for (const patch of patches) {
           requireOk(dragged.apply(new Uint8Array(patch)));
           requireOk(replay.apply(new Uint8Array(patch)));
+          warping = frames.length === warp[0];
           const stats = await draw(dragged, true, 4);
+          warping = false;
           const before = moved;
           moved = await pixels(dragged);
           await draw(replay, false, 0);
@@ -1387,7 +1403,7 @@ async function replayEdits(
         replay.free();
       }
     },
-    { list, patches, expectedBackend, view, image, far, lens, band },
+    { list, patches, expectedBackend, view, image, far, lens, band, warp },
   );
 }
 
@@ -2353,8 +2369,9 @@ for (const build of ["browser", "webgl"] as const) {
       plain: "",
       outline: " under an outline mask painted elsewhere",
       blurred: " in a layer-blurred group",
+      nested: " whose blur reaches into an outer clipped blur",
     } as const;
-    for (const kind of ["plain", "outline", "blurred"] as const) {
+    for (const kind of ["plain", "outline", "blurred", "nested"] as const) {
       test(`coarse readers never cut a neighbouring lens${besideLenses[kind]}`, async ({
         page,
       }) => {
@@ -2362,7 +2379,9 @@ for (const build of ["browser", "webgl"] as const) {
         // the readers the damage touched, cut lens B where lens A ends (x 274/275), part coarse,
         // part exact. So did an outline mask over B that paints elsewhere: B was judged by the
         // mask's paint, not its outline. And a layer blur around B left its blurred fringe out
-        // of the copy. The copy now takes in each reader's whole footprint until none is cut.
+        // of the copy, even past an outer clip it only reaches blurred (re-check 5). The copy
+        // now takes in each reader's whole footprint, as the paint walk composites it, until
+        // none is cut.
         test.setTimeout(240_000);
         const list = new ListWriter(0xffffffff, 1);
         list.reset();
@@ -2411,6 +2430,30 @@ for (const build of ["browser", "webgl"] as const) {
             }),
           );
           list.set(102, 104, smallGlass(257, 81, 100, 83));
+        } else if (kind === "nested") {
+          // B overlaps a lens whose blur shows only past an outer clip from x 360, blurred again.
+          list.set(102, ROOT, smallGlass(259, 67, 110, 93));
+          list.set(
+            104,
+            ROOT,
+            wireRect(
+              360,
+              70,
+              75,
+              100,
+              [{ op: "clip", path: 0, evenOdd: false }, { op: "children" }, { op: "unclip" }],
+              { flags: FLAG.post, postEffects: [{ kind: "layerBlur", radius: 8 }] },
+            ),
+          );
+          list.set(
+            105,
+            104,
+            wireRect(-360, -70, 0, 0, [{ op: "children" }], {
+              flags: FLAG.post,
+              postEffects: [{ kind: "layerBlur", radius: 25 }],
+            }),
+          );
+          list.set(106, 105, smallGlass(257, 81, 100, 83));
         } else {
           list.set(102, ROOT, smallGlass(257, 81, 100, 83));
         }
@@ -2419,9 +2462,12 @@ for (const build of ["browser", "webgl"] as const) {
         list.set(103, ROOT, smallGlass(390, farY, 64, 64));
         list.set(2, ROOT, wireRect(18, 89, 21, 42, [solidFill([0.99, 0.8, 0.07, 1])]));
         const view: ReplayView = { size: [480, 320], zoom: 1, x: 0, y: 0, dpr: 1 };
-        // Inside lens B, B's blurred fringe to its right, and inside the lens out of reach.
-        const lensB: [number, number, number, number] = [262, 86, 90, 73];
-        const fringe: [number, number, number, number] = [358, 90, 30, 70];
+        // Inside lens B, its blurred fringe (past the clip when nested), and inside the lens out
+        // of reach.
+        const lensB: [number, number, number, number] =
+          kind === "nested" ? [264, 72, 90, 80] : [262, 86, 90, 73];
+        const fringe: [number, number, number, number] =
+          kind === "nested" ? [371, 95, 48, 60] : [358, 90, 30, 70];
         const far: [number, number, number, number] = [395, farY + 5, 54, 54];
         const { frames, release } = await replayEdits(
           page,
@@ -2439,7 +2485,7 @@ for (const build of ["browser", "webgl"] as const) {
           expect(frame.held, details).toBe(false);
           expect(frame.farError, details).toBe(0);
           if (frame.exact) expect(frame.error, details).toBeLessThanOrEqual(2);
-          if (kind === "blurred") {
+          if (kind === "blurred" || kind === "nested") {
             // The blur spreads what B shows over its fringe: one never changes alone.
             if (frame.lensDelta > 0) expect(frame.bandDelta, details).toBeGreaterThan(0);
           } else {
@@ -2455,6 +2501,118 @@ for (const build of ["browser", "webgl"] as const) {
         expect(release.error, details).toBeLessThanOrEqual(2);
       });
     }
+
+    test("a complex outline mask over offscreen lenses plans each drag frame quickly", async ({
+      page,
+    }) => {
+      // The review of #394 (re-check 5, P1): the planner bounded the same 120,000-vertex outline
+      // once per lens under it, about 290 ms a frame for 475 offscreen lenses, and a frame then
+      // flickered between retained tiles and a whole frame. A mask's and a clip's bounds are
+      // worked out once a repair now.
+      test.setTimeout(240_000);
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      list.set(1, ROOT, wireRect(0, 0, 480, 320, [solidFill([0.92, 0.87, 0.75, 1])]));
+      for (let i = 0; i < 24; i++) {
+        list.set(
+          10 + i,
+          ROOT,
+          wireRect(20 * i, 0, 8, 320, [solidFill(i % 2 ? [0.1, 0.2, 0.8, 1] : [0.9, 0.2, 0.1, 1])]),
+        );
+      }
+      list.set(2, ROOT, wireRect(18, 89, 10, 11, [solidFill([0.99, 0.8, 0.07, 1])]));
+      list.set(101, ROOT, smallGlass(27, 83, 24, 24));
+      // A 100 x 36 outline drawn with 120,000 vertices, far to the right.
+      const outline = new PathData();
+      const n = 120_000;
+      for (let i = 0; i < n; i++) {
+        const side = Math.floor((i / n) * 4);
+        const t = (i / n) * 4 - side;
+        const x = side === 0 ? t * 100 : side === 1 ? 100 : side === 2 ? (1 - t) * 100 : 0;
+        const y = side === 0 ? 0 : side === 1 ? t * 36 : side === 2 ? 36 : (1 - t) * 36;
+        if (i === 0) outline.moveTo(x, y);
+        else outline.lineTo(x, y);
+      }
+      outline.close();
+      list.set(
+        102,
+        ROOT,
+        wireRect(1500, 85, 100, 36, [], {
+          flags: FLAG.mask,
+          mask: MASK.outlineShapeNonZero,
+          paths: [{ kind: "path", path: outline }],
+        }),
+      );
+      for (let i = 0; i < 475; i++)
+        list.set(1000 + i, ROOT, smallGlass(1502 + 0.1 * i, 88, 1.15, 32));
+      const rows = await driveEngine(
+        page,
+        build,
+        [...list.finish()],
+        [
+          { draw: "rest" },
+          ...movesOf(2, [24, 26, 24], 89).flatMap((apply) => [
+            { apply },
+            { draw: "move" as const },
+          ]),
+        ],
+      );
+      const details = JSON.stringify(rows);
+      const moving = rows.filter((row) => row.plan >= 0).slice(1);
+      expect(moving.length, details).toBe(3);
+      // 3a658c87 took about 300 ms a call (main 7-9 ms), alternating retained tiles and whole.
+      for (const row of moving) expect(row, details).toMatchObject({ plan: 2, exact: true });
+      for (const row of moving) expect(row.ms, details).toBeLessThan(100);
+    });
+
+    test("a planning overrun keeps the picture outside the change", async ({ page }) => {
+      // The review of #394 (re-check 5, P2): when planning overran its time, the drag went to the
+      // retained tiles, which redrew whole tiles: an untouched lens far from the drag flashed
+      // coarse for a frame (3,961 px, up to 197/255). The frame on screen now stays, and what
+      // changed is repaired next call.
+      test.setTimeout(240_000);
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      list.set(1, ROOT, wireRect(0, 0, 480, 320, [solidFill([0.92, 0.87, 0.75, 1])]));
+      for (let i = 0; i < 24; i++) {
+        list.set(
+          10 + i,
+          ROOT,
+          wireRect(20 * i, 0, 8, 320, [solidFill(i % 2 ? [0.1, 0.2, 0.8, 1] : [0.9, 0.2, 0.1, 1])]),
+        );
+      }
+      list.set(101, ROOT, smallGlass(105, 80, 66, 64));
+      list.set(103, ROOT, smallGlass(390, 200, 64, 64));
+      list.set(2, ROOT, wireRect(95, 91, 18, 35, [solidFill([0.99, 0.8, 0.07, 1])]));
+      const view: ReplayView = { size: [480, 320], zoom: 1, x: 0, y: 0, dpr: 1 };
+      const farLens: [number, number, number, number] = [395, 205, 54, 54];
+      const { frames, release } = await replayEdits(
+        page,
+        build,
+        [...list.finish()],
+        movesOf(2, [100, 105, 110, 115, 120], 91),
+        view,
+        undefined,
+        farLens,
+        [0, 0, 0, 0],
+        farLens,
+        // The second move's fifth clock read is the planning cutoff's (calibrated on both
+        // backends): the clock jumps 12 ms there and stays ahead.
+        [1, 5],
+      );
+      const details = JSON.stringify({ frames, release });
+      for (const [i, frame] of frames.entries()) {
+        // The far lens never changes while the drag is elsewhere.
+        expect(frame.bandDelta, details).toBe(0);
+        expect(frame.farError, details).toBe(0);
+        // The overrun holds its frame (if not, the step missed the cutoff: recalibrate it);
+        // every other one is an exact repair.
+        if (i === 1) expect(frame, details).toMatchObject({ held: true, plan: 1 });
+        else expect(frame, details).toMatchObject({ exact: true, plan: 2 });
+      }
+      expect(release.exact, details).toBe(true);
+      expect(release.error, details).toBeLessThanOrEqual(2);
+    });
 
     test("a long chain of overlapping lenses plans a coarse repair in linear time", async ({
       page,

@@ -1957,8 +1957,10 @@ local one, and 876 B from compiling naga's shader error reporting (codespan-repo
 unicode-width) for size, as naga itself is: it only runs when a shader fails. CI built it to
 1,475,373 B. The fourth review's fixes (a repair's effects worked out once, mask outlines, layer
 blur reach, exact scratch credit) added about 60 B more with wgpu-types compiled for size as well
-(texture formats and limits, consulted when a resource is made): CI builds it to 1,475,443 B,
-and compute to 999,389 B.
+(texture formats and limits, consulted when a resource is made and when WebGL2 encodes a pass's
+clears and copies, not in draw loops): CI built it to 1,475,443 B, and compute to 999,389 B. The
+fifth review's fixes (clip and mask bounds once a repair, footprints composited outward, planning
+overruns held) bring them to 1,475,776 B and 999,751 B on the x86_64 builder that matches CI.
 
 Sizes also depended on the checkout. Panic locations held the Cargo home's path, and its length
 moves the data every address in the code points at: one commit measured 1,476,249 B on CI and

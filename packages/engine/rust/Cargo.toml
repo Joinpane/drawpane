@@ -73,7 +73,8 @@ opt-level = "z"
 [profile.release.package.unicode-width]
 opt-level = "z"
 
-# Texture formats and limits: consulted when a resource is made, never per draw.
+# Texture formats and limits: consulted when a resource is made and when WebGL2 encodes a pass's
+# clears and copies, not in draw loops (a 475-lens drag measured the same at "s", within noise).
 [profile.release.package.wgpu-types]
 opt-level = "z"
 

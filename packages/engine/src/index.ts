@@ -313,7 +313,11 @@ export interface GpuCounters {
   readonly overview: number;
   /** Overview tiles dropped: a list or background changed, the overview moved, or one failed to draw. */
   readonly overviewLost: number;
-  /** GPU memory booked against the engine's `gpu_bytes` limit, in bytes. */
+  /**
+   * Bytes the engine books for its frames, tiles, scratch targets and caches. Its `gpu_bytes`
+   * limit also counts readers' and blends' working textures and read-backs in flight, so this is
+   * a part of what the limit holds, not the headroom left under it.
+   */
   readonly bookedBytes: number;
 }
 

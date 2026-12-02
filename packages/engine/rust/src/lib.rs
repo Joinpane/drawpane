@@ -1181,7 +1181,9 @@ impl Engine {
     /// profiling: the renders by purpose (11), the flushes by cause (15), then isolation scopes,
     /// shadow mask misses and hits, tile pauses, then tiles nothing stood in for started while
     /// moving, moving frames held back for the GPU, overview tiles drawn and dropped, and last the
-    /// GPU memory booked against `gpu_bytes`, in bytes. Empty without a GPU.
+    /// bytes the engine books for its frames, tiles, scratch targets and caches (the `gpu_bytes`
+    /// limit counts these, readers' and blends' working textures and read-backs in flight). Empty
+    /// without a GPU.
     #[wasm_bindgen(js_name = gpuCounters)]
     pub fn gpu_counters(&self) -> Vec<u32> {
         let Some(g) = self.core.gpu.as_ref() else {

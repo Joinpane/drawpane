@@ -8919,9 +8919,26 @@ impl Gpu {
         self.shown.map(|s| s.0)
     }
 
-    /// GPU memory booked against the `gpu_bytes` limit.
+    /// The bytes booked for frames, tiles, scratch targets and caches: part of what the
+    /// `gpu_bytes` limit counts (`reserve` adds readers' working textures and read-backs).
     pub fn booked_bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// A repair that can't draw this call: the canvas keeps showing `cur`, and what changed waits
+    /// in the ledger, repaired in one go for the latest state next call. A repair held for
+    /// frames can't draw exact readers in time: the gesture's repairs draw them coarsely.
+    fn repair_hold(&mut self) -> Option<Repair> {
+        self.repair_behind = self.repair_behind.saturating_add(1);
+        self.repair_soft |= self.repair_behind > 2;
+        Some(Repair::Shown(Ok(DrawStats {
+            presented: true,
+            standin: true,
+            plan: 1,
+            pending: 1,
+            in_progress: true,
+            ..DrawStats::default()
+        })))
     }
 
     /// The camera the frame shown was drawn under (not a retained camera's), if one was.
@@ -8971,20 +8988,8 @@ impl Gpu {
         }
         if self.gpu_behind(1) {
             // The canvas keeps showing `cur`: presenting it again would only queue another
-            // full blit behind the work being waited for. What changed waits in the ledger
-            // and is repaired in one go for the latest state once the GPU catches up. A GPU
-            // that stays behind for frames can't draw exact repairs in time: the gesture's
-            // repairs draw readers coarsely.
-            self.repair_behind = self.repair_behind.saturating_add(1);
-            self.repair_soft |= self.repair_behind > 2;
-            return Some(Repair::Shown(Ok(DrawStats {
-                presented: true,
-                standin: true,
-                plan: 1,
-                pending: 1,
-                in_progress: true,
-                ..DrawStats::default()
-            })));
+            // full blit behind the work being waited for.
+            return self.repair_hold();
         }
         let shown = self.shown.filter(|s| {
             s.1 == bg_bits
@@ -9097,9 +9102,10 @@ impl Gpu {
                 continue;
             }
             if !shown.2 {
-                // A crop over an inexact frame can't be exact. A whole frame can, if it fits.
+                // A crop over an inexact frame can't be exact. A whole frame can, if it fits and
+                // planning left the time.
                 let view_rect = Rect::new(0.0, 0.0, f64::from(size.0), f64::from(size.1));
-                if cost(self, priced(view_rect).0) <= REPAIR_FRAME_MS {
+                if cost(self, priced(view_rect).0) <= REPAIR_FRAME_MS && now() - planned <= REPAIR_FRAME_MS {
                     return Some(Repair::Whole);
                 }
                 self.repair_soft = true;
@@ -9107,9 +9113,15 @@ impl Gpu {
                 self.repair_soft = true;
             }
         }
-        // Planning that took a whole repair's time leaves no room to draw: the retained tiles.
+        // Planning that took a whole repair's time leaves no room to draw. The frame on screen
+        // stays for now (the retained tiles would redraw whole tiles around the damage), unless
+        // it has stayed for frames already.
         if now() - planned > REPAIR_FRAME_MS {
-            return Some(Repair::Tiles);
+            return if self.repair_behind > 1 {
+                Some(Repair::Tiles)
+            } else {
+                self.repair_hold()
+            };
         }
         let soft = self.repair_soft;
         // A limit stops the crop without drawing anything: the retained tiles' moving path.
