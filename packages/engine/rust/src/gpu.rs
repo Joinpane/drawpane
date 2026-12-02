@@ -895,6 +895,15 @@ pub enum Repair {
     Tiles,
 }
 
+/// Boxes a repair's exact region keeps at most: past them (`compact`), an exact whole frame.
+const REPAIR_KEPT: usize = 32;
+/// Crops one repair draws at most: their boxes group the exact region's (`crop_groups`).
+const REPAIR_CROPS: usize = 8;
+
+fn area(r: IRect) -> i64 {
+    i64::from(r.x1 - r.x0) * i64::from(r.y1 - r.y0)
+}
+
 /// Merges the boxes in `list` that meet until none do.
 fn merge_meeting(list: &mut Vec<IRect>) {
     let mut i = 0;
@@ -910,31 +919,89 @@ fn merge_meeting(list: &mut Vec<IRect>) {
     }
 }
 
-/// `damage` grown until no backdrop reader in `effects` is cut by it: a reader drawn coarsely
-/// inside is drawn so throughout, or keeps the pixels on screen. Boxes that come to meet merge,
-/// and the rest stay apart: what's between separate changes is the frame on screen. A pass over
-/// the list each time it grows: a chain of readers stays fast. False once `past` says planning
-/// is out of time.
-fn whole_readers(effects: &[Effect], damage: &mut Vec<IRect>, size: (u32, u32), past: &dyn Fn() -> bool) -> bool {
+/// `exact` grown until no backdrop reader in `effects` is cut by it: each reader it meets is
+/// taken in whole, a box of its own (a box round it and what it met could take in glass nothing
+/// reached), so a reader drawn coarsely is drawn so throughout or keeps the pixels on screen. A
+/// pass over the list each time it grows: a chain of readers stays fast. False once `past` says
+/// planning is out of time.
+fn whole_readers(effects: &[Effect], exact: &mut Vec<IRect>, size: (u32, u32), past: &dyn Fn() -> bool) -> bool {
     loop {
         if past() {
             return false;
         }
-        let before = damage.clone();
-        for d in damage.iter_mut() {
-            for f in effects.iter().filter(|f| f.reader) {
-                // Inclusive, as the device box it meets: on whole pixels, `around` changes nothing.
-                let r = IRect::around(f.rect);
-                if r.meets(*d) {
-                    *d = d.union(r.clamp(size.0 as i32, size.1 as i32));
+        let mut grown = false;
+        for f in effects.iter().filter(|f| f.reader) {
+            // Inclusive, as the device box it meets: on whole pixels, `around` changes nothing.
+            let r = IRect::around(f.rect);
+            if exact.iter().any(|d| r.meets(*d)) {
+                let r = r.clamp(size.0 as i32, size.1 as i32);
+                if !r.is_empty() && !exact.iter().any(|d| d.contains_rect(r)) {
+                    exact.push(r);
+                    grown = true;
                 }
             }
         }
-        merge_meeting(damage);
-        if *damage == before {
+        if !grown {
             return true;
         }
     }
+}
+
+/// Merges boxes of `exact` two at a time, least added area first: where the box round both adds
+/// nothing, and while there are more than `REPAIR_KEPT`, where it meets no reader outside
+/// `exact` (the pixels it adds are then drawn as they are on screen, coarse readers or not).
+/// False if more than `REPAIR_KEPT` are left.
+fn compact(exact: &mut Vec<IRect>, effects: &[Effect], size: (u32, u32)) -> bool {
+    loop {
+        let mut outside = Vec::new();
+        for f in effects.iter().filter(|f| f.reader) {
+            let r = IRect::around(f.rect).clamp(size.0 as i32, size.1 as i32);
+            if !r.is_empty() && !exact.iter().any(|d| d.contains_rect(r)) {
+                outside.push(r);
+            }
+        }
+        let mut best: Option<(i64, usize, usize)> = None;
+        for i in 0..exact.len() {
+            for j in i + 1..exact.len() {
+                let (a, b) = (exact[i], exact[j]);
+                let (u, both) = (a.union(b), a.intersect(b));
+                let added = area(u) - area(a) - area(b) + if both.is_empty() { 0 } else { area(both) };
+                if (added <= 0 || !outside.iter().any(|r| r.meets(u))) && best.is_none_or(|(c, ..)| added < c) {
+                    best = Some((added, i, j));
+                }
+            }
+        }
+        match best {
+            Some((added, i, j)) if added <= 0 || exact.len() > REPAIR_KEPT => {
+                let b = exact.swap_remove(j);
+                exact[i] = exact[i].union(b);
+            }
+            _ => return exact.len() <= REPAIR_KEPT,
+        }
+    }
+}
+
+/// The boxes a repair's crops draw: round the exact region's boxes, merged where they meet and,
+/// past `REPAIR_CROPS`, the two whose union is smallest. They only group the drawing: what's
+/// copied back outside the exact region is the frame on screen again (`finish_frame`).
+fn crop_groups(exact: &[IRect]) -> Vec<IRect> {
+    let mut groups = exact.to_vec();
+    merge_meeting(&mut groups);
+    while groups.len() > REPAIR_CROPS {
+        let (mut pick, mut least) = ((0, 1), i64::MAX);
+        for i in 0..groups.len() {
+            for j in i + 1..groups.len() {
+                let a = area(groups[i].union(groups[j]));
+                if a < least {
+                    (pick, least) = ((i, j), a);
+                }
+            }
+        }
+        let b = groups.swap_remove(pick.1);
+        groups[pick.0] = groups[pick.0].union(b);
+        merge_meeting(&mut groups);
+    }
+    groups
 }
 
 struct MotionPrefix {
@@ -8999,12 +9066,13 @@ impl Gpu {
 
     /// Repairs the frame shown after an edit during a gesture (drag plan, section 1). That frame
     /// is current at this camera outside what changed since it was drawn, which
-    /// `TileCache::repair` holds, grown to the readers it reaches. Only those device pixels are
-    /// drawn again, in a crop laid out like a tile: its origin on the frame's level grid modulo
-    /// `REPAIR_ALIGN` (so pyramids keep the phase a whole frame and its tiles use), an apron of
-    /// the readers' reach (`halo_for`) on every side. The crop is copied into the next frame and
-    /// the rest of it comes from the frame on screen as it's presented (`keep`), so pixels
-    /// outside the changes stay the ones on screen. With settled readers when the frame shown is
+    /// `TileCache::repair` holds box by box, grown to the readers it reaches: the exact region.
+    /// Only those device pixels are drawn again, in crops laid out like tiles round groups of its
+    /// boxes: their origins on the frame's level grid modulo `REPAIR_ALIGN` (so pyramids keep
+    /// the phase a whole frame and its tiles use), an apron of the readers' reach (`halo_for`)
+    /// on every side. The crops are copied into the next frame and everything outside the exact
+    /// region comes from the frame on screen as it's presented (`keep`), so pixels outside the
+    /// changes stay the ones on screen however the crops are grouped. With settled readers when the frame shown is
     /// exact and the repair fits `REPAIR_FRAME_MS`, and the result is exact. Else the gesture's
     /// repairs draw readers coarsely, taking in the whole of every reader they reach, and
     /// nothing is marked exact until the rest pipeline draws it so (an exact whole frame instead,
@@ -9012,7 +9080,8 @@ impl Gpu {
     /// drawing earlier frames, or planning ran out of time, the frame on screen stays and the
     /// changes wait for the next call (two calls at most for planning). `Repair::Tiles` when a
     /// limit stops the crop or its readers reach past the largest apron. Either fallback keeps
-    /// the frame on screen outside the damage grown to whole readers, unless it's exact. None
+    /// the frame on screen outside the exact region grown to whole readers, unless it's exact;
+    /// when the region is too scattered to keep box by box, an exact whole frame. None
     /// when the camera or size moved or the frame on screen can't be proved current: the moving
     /// path draws it.
     #[allow(clippy::too_many_arguments)]
@@ -9051,21 +9120,25 @@ impl Gpu {
                 && store.provisional_shown().is_none()
                 && self.pending_images.keys().next().is_none()
         })?;
-        let changed = self.tiles.repair();
+        // More changed than the ledger holds box by box: an exact whole frame, nothing kept.
+        let Some(changed) = self.tiles.repair() else {
+            return Some(Repair::Whole);
+        };
         if changed.is_empty() && shown.0 != generation {
             return None;
         }
-        // Separate changes stay apart: what's between them is the frame on screen.
+        // The exact region: where this frame may differ from the one on screen, box by box (never
+        // a box round several, which could take in glass no change reached). Crops draw boxes
+        // round them; outside them the frame on screen is copied back as it's presented.
         let device = |r: Rect| IRect::around(r).clamp(size.0 as i32, size.1 as i32);
-        let mut damage: Vec<IRect> = Vec::new();
+        let mut exact: Vec<IRect> = Vec::new();
         for r in changed {
             let d = device(view.transform_rect_bbox(*r).inflate(2.0, 2.0));
             if !d.is_empty() {
-                damage.push(d);
+                exact.push(d);
             }
         }
-        merge_meeting(&mut damage);
-        if damage.is_empty() {
+        if exact.is_empty() {
             // Nothing changed in view: the frame shown is this state's.
             let stats = DrawStats {
                 exact: shown.2,
@@ -9120,8 +9193,8 @@ impl Gpu {
                 .filter(|f| meets(f.rect, r))
                 .fold((0, false), |(n, g), f| (n + f.passes, g || f.generic))
         };
-        // A crop for each box of the damage, at its origin on the level grid with an apron of the
-        // readers' reach; they share one scratch size.
+        // A crop for each group of the exact region's boxes, at its origin on the level grid with
+        // an apron of the readers' reach; they share one scratch size.
         let mut crops: Vec<(IRect, i32, i32)> = Vec::new();
         let (mut passes, mut generic, mut need, mut cw, mut ch) = (0, false, (0, 0), 0, 0);
         // A frame drawn some other way: the retained tiles, or an exact whole frame.
@@ -9134,17 +9207,21 @@ impl Gpu {
                 // Coarse readers take in the whole footprint of every reader the copy reaches: a
                 // lens is coarse throughout or keeps the pixels on screen. So does what a
                 // fallback keeps of the frame on screen.
-                if !whole_readers(&effects, &mut damage, size, &past) {
+                if !whole_readers(&effects, &mut exact, size, &past) {
                     return self.repair_hold();
                 }
                 if fallback.is_some() {
                     break;
                 }
             }
+            // Too many separate boxes to keep apart: an exact whole frame, nothing kept.
+            if !compact(&mut exact, &effects, size) {
+                return Some(Repair::Whole);
+            }
             crops.clear();
             let mut apron = 0;
             need = (0, 0);
-            for &d in &damage {
+            for d in crop_groups(&exact) {
                 // Readers reaching past the largest apron: the retained tiles, not a whole walk.
                 let Some(halo) = halo_for(rect(d)) else {
                     fallback = Some(Repair::Tiles);
@@ -9186,10 +9263,13 @@ impl Gpu {
                 self.repair_soft = true;
             }
         }
-        // Outside the damage the frame on screen shows this state: the fallback's frame keeps it
-        // there unless it's exact.
+        // Outside the exact region the frame on screen shows this state: the fallback's frame
+        // keeps it there unless it's exact.
         if let Some(f) = fallback {
-            self.keep = Some((damage, false));
+            if !compact(&mut exact, &effects, size) {
+                return Some(Repair::Whole);
+            }
+            self.keep = Some((exact, false));
             return Some(f);
         }
         // Planning that took a whole repair's time leaves no room to draw.
@@ -9198,18 +9278,19 @@ impl Gpu {
         }
         let soft = self.repair_soft;
         // A limit stops the crop without drawing anything: the retained tiles' moving path, which
-        // keeps the frame on screen outside the damage grown to whole readers.
+        // keeps the frame on screen outside the exact region grown to whole readers.
         let refused = |gpu: &mut Self, e: EngineError| {
-            gpu.keep = (e.code == ErrorCode::Limit).then(|| {
-                let mut whole = damage.clone();
-                whole_readers(&effects, &mut whole, size, &|| false);
-                (whole, false)
-            });
-            Some(if gpu.keep.is_some() {
-                Repair::Tiles
-            } else {
-                Repair::Shown(Err(e))
-            })
+            gpu.keep = None;
+            if e.code != ErrorCode::Limit {
+                return Some(Repair::Shown(Err(e)));
+            }
+            let mut whole = exact.clone();
+            whole_readers(&effects, &mut whole, size, &|| false);
+            if !compact(&mut whole, &effects, size) {
+                return Some(Repair::Whole);
+            }
+            gpu.keep = Some((whole, false));
+            Some(Repair::Tiles)
         };
         self.abort_pending_tile();
         self.abort_pending_whole();
@@ -9239,7 +9320,7 @@ impl Gpu {
         self.repair_gesture = true;
         self.begin_frame_timestamp();
         // The rest of the frame is the one on screen, copied as it's presented.
-        self.keep = Some((damage.clone(), true));
+        self.keep = Some((exact.clone(), true));
         let (mut stats, mut reduced) = (DrawStats::default(), 0);
         for &(d, x0, y0) in &crops {
             let crop = Frame {
@@ -9264,8 +9345,9 @@ impl Gpu {
             self.bump_backdrop_gen();
             let (sx, sy) = (d.x0 - x0, d.y0 - y0);
             let (dw, dh) = d.size();
-            // Only the damage is copied back: glass draws no further, and lenses wholly in the
-            // apron are skipped, unless a generic read in the crop could sample glass output there.
+            // Only the group's box is copied back (outside the exact region the frame on screen goes
+            // over it again): glass draws no further, and lenses wholly in the apron are skipped,
+            // unless a generic read in the crop could sample glass output there.
             let glass_area = (!generic).then_some(IRect {
                 x0: sx,
                 y0: sy,
