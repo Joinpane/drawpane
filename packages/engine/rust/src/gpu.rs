@@ -5548,12 +5548,15 @@ impl Gpu {
                 "render target ({width} × {height} px) exceeds device texture limit ({max_tex} px)"
             )));
         }
-        let freed = self.scratches[slot]
-            .as_ref()
-            .map_or(0, |s| (s.width as usize) * (s.height as usize) * 4 * 2);
+        // What the slot holds now: trimming below can release it first, and it is credited once.
+        let held = |gpu: &Self| {
+            gpu.scratches[slot]
+                .as_ref()
+                .map_or(0, |s| (s.width as usize) * (s.height as usize) * 4 * 2)
+        };
         let bytes = (width as usize) * (height as usize) * 4 * 2;
         for step in 0..=self.scratches.len() {
-            if self.reserve(bytes, freed, "the scratch tile").is_ok() {
+            if self.reserve(bytes, held(self), "the scratch tile").is_ok() {
                 break;
             }
             if step == 0 {
@@ -5565,6 +5568,7 @@ impl Gpu {
                 old.texture.destroy();
             }
         }
+        let freed = held(self);
         self.reserve(bytes, freed, "the scratch tile")?;
         if let Some(old) = self.scratches[slot].take() {
             old.texture.destroy();
@@ -8915,6 +8919,11 @@ impl Gpu {
         self.shown.map(|s| s.0)
     }
 
+    /// GPU memory booked against the `gpu_bytes` limit.
+    pub fn booked_bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// The camera the frame shown was drawn under (not a retained camera's), if one was.
     pub fn shown_view(&self) -> Option<Affine> {
         self.last.map(|l| l.view)
@@ -8933,8 +8942,9 @@ impl Gpu {
     /// exact until the rest pipeline draws it so (an exact whole frame instead, `Repair::Whole`,
     /// when the frame shown is inexact and that fits). While the GPU is still drawing earlier
     /// frames the frame on screen stays and the changes wait for the next call. `Repair::Tiles`
-    /// when a limit stops the crop. None when the camera or size moved or the frame on screen
-    /// can't be proved current: the moving path draws it.
+    /// when a limit stops the crop, its readers reach past the largest apron, or planning alone
+    /// takes a repair's time. None when the camera or size moved or the frame on screen can't be
+    /// proved current: the moving path draws it.
     #[allow(clippy::too_many_arguments)]
     pub fn repair_edit(
         &mut self,
@@ -9031,55 +9041,75 @@ impl Gpu {
                 (need + need / 4).next_multiple_of(step).min(cap).min(max_tex).max(need)
             }
         };
+        // What's drawn, worked out once: pricing and widening go over the list.
+        let planned = now();
+        let effects = store.effects(view);
+        let meets = |a: Rect, b: Rect| a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
+        let priced = |r: Rect| {
+            effects
+                .iter()
+                .filter(|f| meets(f.rect, r))
+                .fold((0, false), |(n, g), f| (n + f.passes, g || f.generic))
+        };
         let (mut passes, mut generic, mut x0, mut y0, mut need, mut cw, mut ch) = (0, false, 0, 0, (0, 0), 0, 0);
         for widen in [false, true] {
             if widen {
                 if !self.repair_soft {
                     break;
                 }
-                // Coarse readers take in the whole of every reader the copy reaches, again until
-                // none is cut: a lens is coarse throughout or keeps the pixels on screen.
-                while let (_, Some(r), _) = store.effects_in(view, rect(damage)) {
-                    let r = device(r);
-                    let grown = IRect {
-                        x0: damage.x0.min(r.x0),
-                        y0: damage.y0.min(r.y0),
-                        x1: damage.x1.max(r.x1),
-                        y1: damage.y1.max(r.y1),
-                    };
-                    if grown == damage {
+                // Coarse readers take in the whole footprint of every reader the copy reaches,
+                // again until none is cut: a lens is coarse throughout or keeps the pixels on
+                // screen. A pass over the list each time it grows: a chain of readers stays fast.
+                loop {
+                    let before = damage;
+                    for f in &effects {
+                        if !f.reader || !meets(f.rect, rect(damage)) {
+                            continue;
+                        }
+                        let r = device(f.rect);
+                        damage = IRect {
+                            x0: damage.x0.min(r.x0),
+                            y0: damage.y0.min(r.y0),
+                            x1: damage.x1.max(r.x1),
+                            y1: damage.y1.max(r.y1),
+                        };
+                    }
+                    if damage == before {
                         break;
                     }
-                    damage = grown;
                 }
             }
-            let halo = halo_for(rect(damage))?;
+            // Readers reaching past the largest apron: the retained tiles, not a whole walk.
+            let Some(halo) = halo_for(rect(damage)) else {
+                return Some(Repair::Tiles);
+            };
             (x0, y0) = (snap(damage.x0 - halo, grid.0), snap(damage.y0 - halo, grid.1));
             need = ((damage.x1 + halo - x0) as u32, (damage.y1 + halo - y0) as u32);
             (cw, ch) = (fit(need.0, last.0, size.0, halo), fit(need.1, last.1, size.1, halo));
             // Priced over what the walk replays: the whole crop, spare room included.
-            (passes, _, generic) = store.effects_in(
-                view,
-                Rect::new(
-                    f64::from(x0),
-                    f64::from(y0),
-                    f64::from(x0) + f64::from(cw),
-                    f64::from(y0) + f64::from(ch),
-                ),
-            );
+            (passes, generic) = priced(Rect::new(
+                f64::from(x0),
+                f64::from(y0),
+                f64::from(x0) + f64::from(cw),
+                f64::from(y0) + f64::from(ch),
+            ));
             if self.repair_soft {
                 continue;
             }
             if !shown.2 {
                 // A crop over an inexact frame can't be exact. A whole frame can, if it fits.
                 let view_rect = Rect::new(0.0, 0.0, f64::from(size.0), f64::from(size.1));
-                if cost(self, store.effects_in(view, view_rect).0) <= REPAIR_FRAME_MS {
+                if cost(self, priced(view_rect).0) <= REPAIR_FRAME_MS {
                     return Some(Repair::Whole);
                 }
                 self.repair_soft = true;
             } else if cost(self, passes) > REPAIR_FRAME_MS {
                 self.repair_soft = true;
             }
+        }
+        // Planning that took a whole repair's time leaves no room to draw: the retained tiles.
+        if now() - planned > REPAIR_FRAME_MS {
+            return Some(Repair::Tiles);
         }
         let soft = self.repair_soft;
         // A limit stops the crop without drawing anything: the retained tiles' moving path.

@@ -73,6 +73,10 @@ opt-level = "z"
 [profile.release.package.unicode-width]
 opt-level = "z"
 
+# Texture formats and limits: consulted when a resource is made, never per draw.
+[profile.release.package.wgpu-types]
+opt-level = "z"
+
 # The fuzz and property tests render thousands of frames: keep them fast in debug builds.
 [profile.dev.package."*"]
 opt-level = 2

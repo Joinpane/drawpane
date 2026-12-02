@@ -313,6 +313,8 @@ export interface GpuCounters {
   readonly overview: number;
   /** Overview tiles dropped: a list or background changed, the overview moved, or one failed to draw. */
   readonly overviewLost: number;
+  /** GPU memory booked against the engine's `gpu_bytes` limit, in bytes. */
+  readonly bookedBytes: number;
 }
 
 /** What drawing ahead between frames did (`RenderEngine.renderGpuAhead`). */
@@ -1470,6 +1472,7 @@ export class RenderEngine {
       motionBackoff: v[rest + 5] ?? 0,
       overview: v[rest + 6] ?? 0,
       overviewLost: v[rest + 7] ?? 0,
+      bookedBytes: v[rest + 8] ?? 0,
     };
   }
 

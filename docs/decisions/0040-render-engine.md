@@ -1954,8 +1954,11 @@ drags the repair can't take (an image still uploading) repaint all ordinary pain
 without it, 1.5 to 9.0 ms per frame on SwiftShader WebGL2. Restoring it costs 1,943 B; the rest of
 the review's fixes about 460 B. 96 B came back from deriving a reader's device reach from its
 local one, and 876 B from compiling naga's shader error reporting (codespan-reporting, termcolor,
-unicode-width) for size, as naga itself is: it only runs when a shader fails. CI builds it to
-1,475,373 B.
+unicode-width) for size, as naga itself is: it only runs when a shader fails. CI built it to
+1,475,373 B. The fourth review's fixes (a repair's effects worked out once, mask outlines, layer
+blur reach, exact scratch credit) added about 60 B more with wgpu-types compiled for size as well
+(texture formats and limits, consulted when a resource is made): 1,475,436 B on the x86_64
+builder, and compute 999,387 B.
 
 Sizes also depended on the checkout. Panic locations held the Cargo home's path, and its length
 moves the data every address in the code points at: one commit measured 1,476,249 B on CI and

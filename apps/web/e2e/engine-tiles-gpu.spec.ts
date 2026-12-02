@@ -1225,11 +1225,12 @@ async function replayEdits(
   image?: { id: number; width: number; height: number },
   far: [x: number, y: number, w: number, h: number] = [0, 0, 0, 0],
   lens: [x: number, y: number, w: number, h: number] = [0, 0, 0, 0],
+  band: [x: number, y: number, w: number, h: number] = [0, 0, 0, 0],
 ) {
   await openEngine(page, build);
   const expectedBackend = build === "webgl" ? "webgl2" : "webgpu";
   return page.evaluate(
-    async ({ list, patches, expectedBackend, view, image, far, lens }) => {
+    async ({ list, patches, expectedBackend, view, image, far, lens, band }) => {
       const { dpr } = view;
       const name = "/engine.js";
       const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
@@ -1304,11 +1305,11 @@ async function replayEdits(
         return out;
       };
       const width = cssW * dpr;
-      // The largest channel difference in `far` (device pixels), away from what changes.
-      const farDiff = (a: Uint8Array, b: Uint8Array) => {
+      // The largest channel difference in `region` (device pixels).
+      const regionDiff = (a: Uint8Array, b: Uint8Array, region = far) => {
         let max = 0;
-        for (let y = far[1]; y < far[1] + far[3]; y++) {
-          for (let x = far[0]; x < far[0] + far[2]; x++) {
+        for (let y = region[1]; y < region[1] + region[3]; y++) {
+          for (let x = region[0]; x < region[0] + region[2]; x++) {
             const i = (y * width + x) * 4;
             for (let c = 0; c < 3; c++)
               max = Math.max(max, Math.abs((a[i + c] ?? 0) - (b[i + c] ?? 0)));
@@ -1364,8 +1365,11 @@ async function replayEdits(
           frames.push({
             ...stats,
             error: diff(moved, exact),
-            farError: farDiff(moved, exact),
+            farError: regionDiff(moved, exact),
             lens: lensColumns(moved, exact),
+            // How much `lens` and `band` changed from the frame before.
+            lensDelta: regionDiff(moved, before, lens),
+            bandDelta: regionDiff(moved, before, band),
             held: diff(moved, before) === 0,
           });
         }
@@ -1383,7 +1387,80 @@ async function replayEdits(
         replay.free();
       }
     },
-    { list, patches, expectedBackend, view, image, far, lens },
+    { list, patches, expectedBackend, view, image, far, lens, band },
+  );
+}
+
+/** A step `driveEngine` takes: an edit, a moving frame, a frame at rest (drawn until exact), one
+ * whole frame without a budget, or dropping the view's caches (reported as plan -2). */
+type EngineStep = { apply: number[] } | { draw: "move" | "rest" | "whole" } | { clear: true };
+
+/**
+ * Runs `steps` on one engine at `size` (DPR 1), with `gpuBytes` as its GPU memory limit when
+ * given, and reports each frame's time in the render call, plan, exactness and pending work, and
+ * after every step the GPU memory the engine has booked (`gpuCounters`' last entry).
+ */
+async function driveEngine(
+  page: Page,
+  build: GpuBuild,
+  list: number[],
+  steps: EngineStep[],
+  size: [number, number] = [480, 320],
+  gpuBytes = 0,
+) {
+  await openEngine(page, build);
+  return page.evaluate(
+    async ({ list, steps, size, gpuBytes }) => {
+      const name = "/engine.js";
+      const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
+      await glue.default({ module_or_path: "/engine_bg.wasm" });
+      const requireOk = (out: { ok: boolean; message: string; free(): void }) => {
+        const { ok, message } = out;
+        out.free();
+        if (!ok) throw new Error(message);
+      };
+      const engine = new glue.Engine(0, 0);
+      const device = await glue.createGpu(null, 0);
+      try {
+        if (gpuBytes) requireOk(engine.setLimit("gpu_bytes", gpuBytes));
+        if (!engine.attachGpu || !engine.renderGpu || !engine.gpuCounters)
+          throw new Error("the browser glue has no GPU entry points");
+        requireOk(engine.attachGpu(device));
+        requireOk(engine.apply(new Uint8Array(list)));
+        const bg = new Float32Array([1, 1, 1, 1]);
+        const draw = async (moving: boolean, budget = moving ? 4 : 8) => {
+          const t0 = performance.now();
+          const out = engine.renderGpu?.(size[0], size[1], 1, 0, 0, 1, bg, moving, budget, true);
+          const ms = performance.now() - t0;
+          if (!out) throw new Error("no GPU renderer");
+          const stats = { ms, plan: out.plan, exact: out.exact, pending: out.pending };
+          requireOk(out);
+          await engine.gpuFinished?.();
+          return stats;
+        };
+        const booked = () => engine.gpuCounters?.().at(-1) ?? -1;
+        const rows = [];
+        for (const step of steps) {
+          if ("apply" in step) requireOk(engine.apply(new Uint8Array(step.apply)));
+          else if ("clear" in step) engine.clearViewCaches();
+          else if (step.draw === "move") rows.push({ ...(await draw(true)), booked: booked() });
+          else if (step.draw === "whole")
+            rows.push({ ...(await draw(false, 0)), booked: booked() });
+          else {
+            let stats = await draw(false);
+            for (let i = 0; i < 60 && !stats.exact; i++) stats = await draw(false);
+            rows.push({ ...stats, booked: booked() });
+          }
+          if ("clear" in step)
+            rows.push({ ms: 0, plan: -2, exact: false, pending: 0, booked: booked() });
+        }
+        return rows;
+      } finally {
+        engine.free();
+        device.free();
+      }
+    },
+    { list, steps, size, gpuBytes },
   );
 }
 
@@ -2272,11 +2349,120 @@ for (const build of ["browser", "webgl"] as const) {
       });
     }
 
-    test("coarse readers never cut a neighbouring lens", async ({ page }) => {
-      // The review of #394 (re-check 3, P1): widening the coarse copy once, to the readers the
-      // damage touched, cut lens B where lens A ends (x 274/275), part coarse, part exact. The
-      // copy now takes in every reader it reaches until none is cut, so each lens is coarse
-      // throughout or untouched, and a lens out of reach stays exact.
+    const besideLenses = {
+      plain: "",
+      outline: " under an outline mask painted elsewhere",
+      blurred: " in a layer-blurred group",
+    } as const;
+    for (const kind of ["plain", "outline", "blurred"] as const) {
+      test(`coarse readers never cut a neighbouring lens${besideLenses[kind]}`, async ({
+        page,
+      }) => {
+        // The reviews of #394 (re-checks 3 and 4, P1 and P2): widening the coarse copy once, to
+        // the readers the damage touched, cut lens B where lens A ends (x 274/275), part coarse,
+        // part exact. So did an outline mask over B that paints elsewhere: B was judged by the
+        // mask's paint, not its outline. And a layer blur around B left its blurred fringe out
+        // of the copy. The copy now takes in each reader's whole footprint until none is cut.
+        test.setTimeout(240_000);
+        const list = new ListWriter(0xffffffff, 1);
+        list.reset();
+        list.set(1, ROOT, wireRect(0, 0, 480, 320, [solidFill([0.92, 0.87, 0.75, 1])]));
+        for (let i = 0; i < 24; i++) {
+          list.set(
+            10 + i,
+            ROOT,
+            wireRect(20 * i, 0, 8, 320, [
+              solidFill(i % 2 ? [0.1, 0.2, 0.8, 1] : [0.9, 0.2, 0.1, 1]),
+            ]),
+          );
+        }
+        list.set(
+          100,
+          ROOT,
+          wireRect(
+            162,
+            82,
+            72,
+            52,
+            Array.from({ length: 24 }, () => blurOp(8)),
+          ),
+        );
+        list.set(101, ROOT, smallGlass(182, 65, 93, 92));
+        if (kind === "outline") {
+          // An outline mask over B whose only paint is a small child away from B.
+          list.set(
+            104,
+            ROOT,
+            wireRect(245, 60, 125, 130, [{ op: "children" }], {
+              flags: FLAG.mask,
+              mask: MASK.outlineShapeNonZero,
+            }),
+          );
+          list.set(105, 104, wireRect(105, 112, 10, 8, [solidFill([1, 1, 1, 1])]));
+          list.set(102, ROOT, smallGlass(257, 81, 100, 83));
+          list.set(106, ROOT, wireRect(0, 0, 1, 1, [], { flags: FLAG.endsMask }));
+        } else if (kind === "blurred") {
+          list.set(
+            104,
+            ROOT,
+            wireRect(0, 0, 0, 0, [{ op: "children" }], {
+              flags: FLAG.post,
+              postEffects: [{ kind: "layerBlur", radius: 25 }],
+            }),
+          );
+          list.set(102, 104, smallGlass(257, 81, 100, 83));
+        } else {
+          list.set(102, ROOT, smallGlass(257, 81, 100, 83));
+        }
+        // Out of reach: below B's blurred footprint (62 page units past B) when B is blurred.
+        const farY = kind === "blurred" ? 240 : 200;
+        list.set(103, ROOT, smallGlass(390, farY, 64, 64));
+        list.set(2, ROOT, wireRect(18, 89, 21, 42, [solidFill([0.99, 0.8, 0.07, 1])]));
+        const view: ReplayView = { size: [480, 320], zoom: 1, x: 0, y: 0, dpr: 1 };
+        // Inside lens B, B's blurred fringe to its right, and inside the lens out of reach.
+        const lensB: [number, number, number, number] = [262, 86, 90, 73];
+        const fringe: [number, number, number, number] = [358, 90, 30, 70];
+        const far: [number, number, number, number] = [395, farY + 5, 54, 54];
+        const { frames, release } = await replayEdits(
+          page,
+          build,
+          [...list.finish()],
+          movesOf(2, [21, 27, 182, 186, 191, 29, 37], 89),
+          view,
+          undefined,
+          far,
+          lensB,
+          fringe,
+        );
+        const details = JSON.stringify({ frames, release });
+        for (const frame of frames) {
+          expect(frame.held, details).toBe(false);
+          expect(frame.farError, details).toBe(0);
+          if (frame.exact) expect(frame.error, details).toBeLessThanOrEqual(2);
+          if (kind === "blurred") {
+            // The blur spreads what B shows over its fringe: one never changes alone.
+            if (frame.lensDelta > 0) expect(frame.bandDelta, details).toBeGreaterThan(0);
+          } else {
+            // No seam: lens B's columns all match the exact picture, or none does.
+            expect(Math.min(...frame.lens), details).toBeLessThanOrEqual(3);
+          }
+        }
+        expect(
+          frames.some((frame) => !frame.exact),
+          details,
+        ).toBe(true);
+        expect(release.exact, details).toBe(true);
+        expect(release.error, details).toBeLessThanOrEqual(2);
+      });
+    }
+
+    test("a long chain of overlapping lenses plans a coarse repair in linear time", async ({
+      page,
+    }) => {
+      // The review of #394 (re-check 4, P1): with 475 overlapping glass siblings the coarse
+      // widening rebuilt every reader's bounds for each of ~375 steps, scanning siblings for
+      // masks each time: 1.6 s a frame before any drawing. The bounds are worked out once a
+      // repair now, and widening goes over that list.
       test.setTimeout(240_000);
       const list = new ListWriter(0xffffffff, 1);
       list.reset();
@@ -2292,45 +2478,121 @@ for (const build of ["browser", "webgl"] as const) {
         100,
         ROOT,
         wireRect(
-          162,
-          82,
-          72,
-          52,
-          Array.from({ length: 24 }, () => blurOp(8)),
+          27,
+          83,
+          10,
+          20,
+          Array.from({ length: 24 }, () => blurOp(4)),
         ),
       );
-      list.set(101, ROOT, smallGlass(182, 65, 93, 92));
-      list.set(102, ROOT, smallGlass(257, 81, 100, 83));
-      list.set(103, ROOT, smallGlass(390, 200, 64, 64));
-      list.set(2, ROOT, wireRect(18, 89, 21, 42, [solidFill([0.99, 0.8, 0.07, 1])]));
-      const view: ReplayView = { size: [480, 320], zoom: 1, x: 0, y: 0, dpr: 1 };
-      // Inside lens B, and inside the lens out of reach.
-      const lensB: [number, number, number, number] = [262, 86, 90, 73];
-      const far: [number, number, number, number] = [395, 205, 54, 54];
-      const { frames, release } = await replayEdits(
+      for (let i = 0; i < 475; i++) {
+        const lens = smallGlass(34 + 0.9 * i, 81, 1.15, 36);
+        list.set(1000 + i, ROOT, {
+          ...lens,
+          paths: [{ kind: "rect", w: 1.15, h: 36, radii: [0, 0, 0, 0], smoothing: 0 }],
+        });
+      }
+      list.set(2, ROOT, wireRect(18, 89, 10, 11, [solidFill([0.99, 0.8, 0.07, 1])]));
+      const moves = movesOf(2, [24, 26, 24], 89);
+      const rows = await driveEngine(
         page,
         build,
         [...list.finish()],
-        movesOf(2, [21, 27, 182, 186, 191, 29, 37], 89),
-        view,
-        undefined,
-        far,
-        lensB,
+        [{ draw: "rest" }, ...moves.flatMap((apply) => [{ apply }, { draw: "move" as const }])],
       );
-      const details = JSON.stringify({ frames, release });
-      for (const frame of frames) {
-        expect(frame.held, details).toBe(false);
-        expect(frame.farError, details).toBe(0);
-        if (frame.exact) expect(frame.error, details).toBeLessThanOrEqual(2);
-        // No seam: lens B's columns all match the exact picture, or none does.
-        expect(Math.min(...frame.lens), details).toBeLessThanOrEqual(3);
+      const details = JSON.stringify(rows);
+      const moving = rows.filter((row) => row.plan >= 0).slice(1);
+      expect(moving.length, details).toBe(3);
+      // 01191a51 took 1.6-2.0 s a call here, all of it before drawing.
+      for (const row of moving) expect(row.ms, details).toBeLessThan(600);
+    });
+
+    test("growing a repair's scratch under memory pressure books what it holds", async ({
+      page,
+    }) => {
+      // The review of #394 (re-check 4, P2): a repair scratch replaced after a trim had already
+      // released it was credited twice, so the engine booked less than it held and could
+      // allocate past its limit. Dropping every cache after the drag must bring the book back
+      // to where it was before it.
+      test.setTimeout(240_000);
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      list.set(101, ROOT, wireRect(0, 0, 1600, 960, [solidFill([0.94, 0.85, 0.8, 1])]));
+      list.set(2, ROOT, wireRect(220, 300, 40, 55, [solidFill([0.99, 0.8, 0.07, 1])]));
+      list.set(120, ROOT, smallGlass(220, 290, 300, 280));
+      const at = (k: number, x: number, y: number) => {
+        const patch = new ListWriter(k, k + 1);
+        patch.transform(2, [1, 0, 0, 1, x, y]);
+        return [...patch.finish()];
+      };
+      const moves = [
+        [235, 300],
+        [245, 300],
+        [1070, 720],
+        [1255, 825],
+        [290, 310],
+      ].map(([x, y], i) => at(i + 1, x ?? 0, y ?? 0));
+      // The drag that grows the scratch under pressure, then one that doesn't: once released
+      // and every cache dropped, both engines book the same frames and overview.
+      const scene = [...list.finish()];
+      const steps = (applied: number[][]): EngineStep[] => [
+        { draw: "whole" },
+        ...applied.flatMap((apply) => [{ apply }, { draw: "move" as const }]),
+        { draw: "rest" },
+        { clear: true },
+      ];
+      const pressed = await driveEngine(
+        page,
+        build,
+        scene,
+        steps(moves),
+        [1600, 960],
+        49 * 1024 * 1024,
+      );
+      const plain = await driveEngine(
+        page,
+        build,
+        scene,
+        steps([at(1, 225, 300)]),
+        [1600, 960],
+        49 * 1024 * 1024,
+      );
+      const details = JSON.stringify({ pressed, plain });
+      const after = pressed.at(-1)?.booked ?? -1;
+      const baseline = plain.at(-1)?.booked ?? -2;
+      expect(baseline, details).toBeGreaterThan(0);
+      expect(after, details).toBe(baseline);
+    });
+
+    test("a reader too wide for a repair's apron keeps to the retained tiles", async ({ page }) => {
+      // The review of #394 (re-check 4, P2): a reader reaching past the largest apron made the
+      // repair give up to the moving path, which drew the whole view with its reader halo in
+      // one call (9-23 ms against a 4 ms budget). It now keeps to the retained tiles.
+      test.setTimeout(240_000);
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      list.set(1, ROOT, wireRect(0, 0, 480, 320, [solidFill([0.92, 0.87, 0.75, 1])]));
+      for (let i = 0; i < 24; i++) {
+        list.set(
+          10 + i,
+          ROOT,
+          wireRect(20 * i, 0, 8, 320, [solidFill(i % 2 ? [0.1, 0.2, 0.8, 1] : [0.9, 0.2, 0.1, 1])]),
+        );
       }
-      expect(
-        frames.some((frame) => !frame.exact),
-        details,
-      ).toBe(true);
-      expect(release.exact, details).toBe(true);
-      expect(release.error, details).toBeLessThanOrEqual(2);
+      list.set(2, ROOT, wireRect(3200, 89, 95, 96, [blurOp(1500)]));
+      const moves = movesOf(2, [115, 120, 131, 145], 89);
+      const rows = await driveEngine(
+        page,
+        build,
+        [...list.finish()],
+        [{ draw: "rest" }, ...moves.flatMap((apply) => [{ apply }, { draw: "move" as const }])],
+      );
+      const details = JSON.stringify(rows);
+      const moving = rows.filter((row) => row.plan >= 0).slice(1);
+      expect(moving.length, details).toBe(4);
+      // Plan 4 is the whole view with its reader halo.
+      for (const row of moving) expect(row, details).toMatchObject({ exact: false });
+      for (const row of moving) expect(row.plan, details).not.toBe(4);
     });
 
     test("one slow repair doesn't keep later drags coarse", async ({ page }) => {

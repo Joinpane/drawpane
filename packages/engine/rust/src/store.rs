@@ -229,6 +229,18 @@ pub struct Applied {
     pub precise: Option<Vec<Dirty>>,
 }
 
+/// An effect a frame draws (`Store::effects`).
+pub struct Effect {
+    /// Its footprint on the device, enclosing layer effects' reach included.
+    pub rect: Rect,
+    /// The GPU passes it runs.
+    pub passes: u32,
+    /// It reads the backdrop.
+    pub reader: bool,
+    /// It holds a generic read, which could sample glass output.
+    pub generic: bool,
+}
+
 pub struct Store {
     pub limits: Limits,
     pub nodes: HashMap<u32, Node>,
@@ -2095,33 +2107,34 @@ impl Store {
         false
     }
 
-    /// What drawing `rect` (device pixels under `view`) replays, for a repair's cost: the GPU
-    /// passes of the effects drawn there (backdrop readers, shadows, post effects), the union of
-    /// where the backdrop readers among them paint, and whether a generic read is among them.
-    /// Only what the paint walk draws counts:
-    /// nothing under a hidden or fully transparent layer, and only where every ancestor's clip
-    /// and every mask over it (by the mask's bounds) can show it.
-    pub fn effects_in(&self, view: Affine, rect: Rect) -> (u32, Option<Rect>, bool) {
-        let (mut passes, mut readers, mut generic) = (0, None::<Rect>, false);
+    /// The effects a frame under `view` draws, for a repair's cost (`Gpu::repair_edit`), worked
+    /// out once a repair: each with its GPU passes (backdrop readers, shadows, post effects) and
+    /// its footprint on the device, enclosing layer effects' reach included. Only what the paint
+    /// walk draws counts: nothing under a hidden or fully transparent layer, and only where every
+    /// ancestor's clip and every mask over it can show it (an outline mask by its path, a picture
+    /// mask by what it paints, a device pixel to spare).
+    pub fn effects(&self, view: Affine) -> Vec<Effect> {
+        let spare = 2.0 / view.determinant().abs().sqrt().max(1e-9);
+        let mut out = Vec::new();
         'nodes: for (&id, node) in &self.nodes {
             let r = &node.record;
-            let (mut n, mut read) = (4 * r.post_effects.len() as u32, false);
+            let (mut passes, mut generic) = (4 * r.post_effects.len() as u32, false);
             for op in &r.ops {
-                n += match op {
+                passes += match op {
                     Op::Glass(_) => 13,
                     Op::BackgroundBlur(_) | Op::ProgressiveBlur(_) => 5,
                     Op::Read { .. } => {
-                        read = true;
+                        generic = true;
                         2
                     }
                     Op::DropShadow { .. } | Op::InnerShadow { .. } => 2,
                     _ => 0,
                 };
             }
-            let Some(mut e) = self.world_extent(id).filter(|_| n > 0) else {
+            let Some(mut e) = self.world_extent(id).filter(|_| passes > 0 && id != ROOT) else {
                 continue;
             };
-            let mut at = id;
+            let (mut at, mut pad) = (id, 0.0f64);
             while at != ROOT {
                 let Some(c) = self.nodes.get(&at) else {
                     continue 'nodes;
@@ -2132,14 +2145,15 @@ impl Store {
                 let Some(p) = self.nodes.get(&c.parent) else {
                     break;
                 };
-                if c.parent != ROOT
-                    && let Some(clip) = self.children_clip(&p.record)
-                {
-                    e = e.intersect(self.world(c.parent).transform_rect_bbox(clip));
-                }
-                // A mask covers the siblings after it, up to one that ends it.
+                // A mask covers the siblings after it, up to one that ends it. Only a parent with a
+                // mask needs the scan, so a long list of siblings stays linear.
                 let mut mask = None;
-                for s in p.children.iter().take_while(|&&s| s != at) {
+                let scan = if self.parent_has_mask(c.parent) {
+                    &p.children[..]
+                } else {
+                    &[]
+                };
+                for s in scan.iter().take_while(|&&s| s != at) {
                     if let Some(m) = self.nodes.get(s).map(|m| &m.record).filter(|m| !m.hidden()) {
                         if m.is_mask() {
                             mask = Some(*s);
@@ -2148,26 +2162,42 @@ impl Store {
                         }
                     }
                 }
-                if let Some(m) = mask
-                    .filter(|_| !c.record.ends_mask())
-                    .and_then(|m| self.world_extent(m))
-                {
-                    e = e.intersect(m);
+                if let Some(m) = mask.filter(|_| !c.record.ends_mask()) {
+                    let mr = &self.nodes[&m].record;
+                    // An outline mask covers its path, a picture mask what it paints.
+                    let cover = if mr.is_picture_mask() {
+                        self.world_extent(m)
+                    } else {
+                        mr.entry_bounds(0, &|g| self.glyphs.bounds(g))
+                            .map(|b| bbox(self.world(m), b))
+                    };
+                    if let Some(m) = cover {
+                        e = e.intersect(m.inflate(spare, spare));
+                    }
+                }
+                if c.parent != ROOT {
+                    if let Some(clip) = self.children_clip(&p.record) {
+                        e = e.intersect(bbox(self.world(c.parent), clip));
+                    }
+                    // What an enclosing layer effect spreads its result over (`dirty_extent`).
+                    pad += p.record.post_dirty_pad();
+                    if p.record.blend != 0 || (p.record.isolate() && p.record.opacity < 1.0) {
+                        pad = pad.max(self.bounds_and_pad(c.parent).1);
+                    }
                 }
                 at = c.parent;
             }
             // `intersect` leaves an empty rectangle where a clip or a mask hides it all.
-            let d = view.transform_rect_bbox(e);
-            if !(e.width() > 0.0 && e.height() > 0.0) || !overlaps(d, rect) {
-                continue;
-            }
-            passes += n;
-            generic |= read;
-            if r.reads().is_some() {
-                readers = Some(readers.map_or(d, |u| u.union(d)));
+            if e.width() > 0.0 && e.height() > 0.0 {
+                out.push(Effect {
+                    rect: bbox(view, e.inflate(pad, pad)),
+                    passes,
+                    reader: r.reads().is_some(),
+                    generic,
+                });
             }
         }
-        (passes, readers, generic)
+        out
     }
 
     /// Where the touched records paint now, added to where they painted before.
@@ -2601,6 +2631,12 @@ impl Store {
             })
             .min()
     }
+}
+
+/// `t.transform_rect_bbox(r)`, kept out of line for `Store::effects`.
+#[inline(never)]
+fn bbox(t: Affine, r: Rect) -> Rect {
+    t.transform_rect_bbox(r)
 }
 
 fn overlaps(a: Rect, b: Rect) -> bool {
