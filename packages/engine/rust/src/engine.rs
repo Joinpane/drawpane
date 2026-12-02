@@ -459,15 +459,24 @@ impl Engine {
         } else {
             self.store.dirty(&strict, Affine::IDENTITY, 1.5)
         };
-        // What a repair redraws (`Gpu::repair_edit`): the precise changes, swept again only on a
-        // page a repair can run on, else the conservative ones.
+        // What a repair redraws (`Gpu::repair_edit`): the precise changes, with every reader's
+        // reach worked out on the device under the camera of the frame shown (a halo in page
+        // units falls short under a non-uniform scale, and glass keeps a fixed device pad).
+        // On a page no repair runs on, everything.
         #[cfg(feature = "gpu-common")]
-        let repair = match precise {
-            Some(p) if !full && self.store.nodes.len() <= REPAIR_RECORDS => {
-                let p: Vec<Dirty> = p.iter().copied().filter(|d| !d.refine).collect();
-                self.store.dirty(&p, Affine::IDENTITY, 1.5)
+        let repair: Vec<Rect> = match self.gpu.as_ref().and_then(|g| g.shown_view()) {
+            _ if full || strict.is_empty() => Vec::new(),
+            Some(view) if self.store.nodes.len() <= REPAIR_RECORDS => {
+                let set: Vec<Dirty> =
+                    precise.map_or_else(|| strict.clone(), |p| p.iter().copied().filter(|d| !d.refine).collect());
+                let page = view.inverse();
+                self.store
+                    .dirty_on(&set, view, 1.5)
+                    .iter()
+                    .map(|r| page.transform_rect_bbox(*r))
+                    .collect()
             }
-            _ => changed.clone(),
+            _ => vec![Rect::new(-1.0e9, -1.0e9, 1.0e9, 1.0e9)],
         };
         #[cfg(not(feature = "gpu-common"))]
         let _ = precise;

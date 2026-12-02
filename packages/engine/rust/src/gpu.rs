@@ -874,6 +874,12 @@ struct ScratchTile {
 /// tile does modulo `TILE`: the even phase glass rims want, and the phase of every blur pyramid
 /// step up to it (`Gpu::repair_edit`).
 const REPAIR_ALIGN: i64 = 64;
+/// Main-thread milliseconds a repair, or the exact whole frame drawn in its place, may take in
+/// one call: past it the frame on screen stays, nothing is submitted, and the rest pipeline
+/// finishes once the gesture rests (`Gpu::repair_edit`).
+const REPAIR_FRAME_MS: f64 = 12.0;
+const REPAIR_BASE_MS: f64 = 1.0;
+
 /// What `Gpu::repair_edit` did.
 pub enum Repair {
     /// A frame was presented: the repaired one, the one shown unchanged, or the one on screen
@@ -1875,6 +1881,8 @@ pub struct Gpu {
     /// An image shown changed resolution since the frame shown was drawn, which
     /// `TileCache::changed` doesn't hold: a drag can't repair that frame (`repair_edit`).
     pub image_refined: bool,
+    /// Main-thread milliseconds a repair took per reader it replayed, lately: its estimate.
+    repair_ms_per_reader: f64,
     /// Tiles a held retained camera already refused because no slot could hold the
     /// drawn tile or its bake hit a limit, so the hold skips them for the tiles
     /// behind them and never retries one. Keyed by the camera, size and generation
@@ -2849,6 +2857,7 @@ impl Gpu {
             input_view: None,
             retained_camera_view: None,
             image_refined: false,
+            repair_ms_per_reader: 1.0,
             retained_refused: HashSet::new(),
             retained_refused_at: None,
             retained_halo_refused: HashSet::new(),
@@ -8877,6 +8886,11 @@ impl Gpu {
         self.shown.map(|s| s.0)
     }
 
+    /// The camera the frame shown was drawn under (not a retained camera's), if one was.
+    pub fn shown_view(&self) -> Option<Affine> {
+        self.last.map(|l| l.view)
+    }
+
     /// Repairs the frame shown after an edit during a gesture (drag plan, section 1). That frame
     /// is exact for an earlier state at this camera, and `TileCache::repair` holds every change
     /// since, grown to the readers it reaches. Only those device pixels are drawn again, with
@@ -8908,6 +8922,28 @@ impl Gpu {
         let bg_bits = background.map(f32::to_bits);
         let (t0, submits0) = (now(), self.submits);
         let on_screen = self.retained_camera_view.is_none() && self.screen.standin.is_none();
+        // What drawing `rect` costs the main thread: the readers it replays, at what they took
+        // lately. Past a frame's worth, the frame on screen stays (`keep`), never cheaper glass.
+        let over = |gpu: &Self, rect: Rect| {
+            let readers = store.readers_in_rect(view, rect, usize::MAX) as f64;
+            REPAIR_BASE_MS + gpu.repair_ms_per_reader * readers > REPAIR_FRAME_MS
+        };
+        let keep = || {
+            Some(Repair::Shown(Ok(DrawStats {
+                presented: true,
+                standin: true,
+                plan: 1,
+                ..DrawStats::default()
+            })))
+        };
+        let view_rect = Rect::new(0.0, 0.0, f64::from(size.0), f64::from(size.1));
+        let whole = |gpu: &Self| {
+            if on_screen && over(gpu, view_rect) {
+                keep()
+            } else {
+                Some(Repair::Whole)
+            }
+        };
         if on_screen {
             // On WebGL2 `check` polls, so the GPU's progress is current.
             if let Err(e) = self.check() {
@@ -8937,11 +8973,11 @@ impl Gpu {
                     && self.pending_images.keys().next().is_none()
             })
         else {
-            return Some(Repair::Whole);
+            return whole(self);
         };
         let changed = self.tiles.repair().map(|r| view.transform_rect_bbox(r));
         if changed.is_none() && shown.0 != generation {
-            return Some(Repair::Whole);
+            return whole(self);
         }
         let damage = changed.map_or(
             IRect {
@@ -8974,7 +9010,7 @@ impl Gpu {
             )),
             crate::tiles::Level::of(view),
         ) else {
-            return Some(Repair::Whole);
+            return whole(self);
         };
         let snap = |v: i32, g: i64| v - (i64::from(v) - g).rem_euclid(REPAIR_ALIGN) as i32;
         let (x0, y0) = (snap(damage.x0 - halo, grid.0), snap(damage.y0 - halo, grid.1));
@@ -8985,6 +9021,16 @@ impl Gpu {
             ((damage.x1 + halo - x0) as u32).next_multiple_of(step),
             ((damage.y1 + halo - y0) as u32).next_multiple_of(step),
         );
+        let crop_rect = Rect::new(
+            f64::from(x0),
+            f64::from(y0),
+            f64::from(x0) + f64::from(cw),
+            f64::from(y0) + f64::from(ch),
+        );
+        let readers = store.readers_in_rect(view, crop_rect, usize::MAX);
+        if over(self, crop_rect) {
+            return keep();
+        }
         self.abort_pending_tile();
         self.abort_pending_whole();
         self.forget_motion_prefix();
@@ -9029,7 +9075,33 @@ impl Gpu {
         self.bump_backdrop_gen();
         self.begin_frame_timestamp();
         let (sx, sy) = (damage.x0 - x0, damage.y0 - y0);
-        self.begin_active(None, None, None, (sx, sy), crop.view, cw, ch, background, false);
+        let (dw, dh) = damage.size();
+        // Only the damage is copied back: glass draws no further, and lenses wholly in the apron
+        // are skipped, unless a generic read could sample glass output there.
+        let glass_area = (!store.readers().iter().any(|id| {
+            store.nodes.get(id).is_some_and(|n| {
+                n.record
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, crate::record::Op::Read { .. }))
+            })
+        }))
+        .then_some(IRect {
+            x0: sx,
+            y0: sy,
+            x1: sx + dw as i32,
+            y1: sy + dh as i32,
+        });
+        self.begin_active(None, None, glass_area, (sx, sy), crop.view, cw, ch, background, false);
+        // Glass masks are packed and rasterized together, as tiles and whole frames do.
+        if let Err(e) = self.prepare_glass_masks(store, &crop) {
+            self.discard_draw();
+            return Some(if e.code == ErrorCode::Limit {
+                Repair::Whole
+            } else {
+                Repair::Shown(Err(e))
+            });
+        }
         let mut encoder = self.take_encoder("repair base");
         copy_rect(
             &mut encoder,
@@ -9052,7 +9124,6 @@ impl Gpu {
                 });
             }
         };
-        let (dw, dh) = damage.size();
         let copy = (
             false,
             dst,
@@ -9064,7 +9135,10 @@ impl Gpu {
             Err(e) => return Some(Repair::Shown(Err(e))),
         };
         let exact = stats.exact() && active.total_reduced == 0;
-        active.record_into(&mut stats, now() - t0);
+        let ms = now() - t0;
+        active.record_into(&mut stats, ms);
+        let per_reader = (ms - REPAIR_BASE_MS).max(0.0) / readers.max(1) as f64;
+        self.repair_ms_per_reader = (0.75 * self.repair_ms_per_reader + 0.25 * per_reader).clamp(0.05, 50.0);
         stats.exact = exact;
         stats.standin = !exact;
         stats.direct = true;

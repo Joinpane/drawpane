@@ -2075,24 +2075,27 @@ impl Store {
 
     /// Whether any visible backdrop reader may paint inside `rect` (in device pixels under `view`).
     pub fn has_reader_in_rect(&self, view: Affine, rect: Rect) -> bool {
+        self.readers_in_rect(view, rect, 1) > 0
+    }
+
+    /// How many shown readers paint into `rect` (device pixels under `view`), counting at most
+    /// `limit`: what a draw of that rectangle replays.
+    pub fn readers_in_rect(&self, view: Affine, rect: Rect, limit: usize) -> usize {
         if self.readers.is_empty() {
-            return false;
+            return 0;
         }
         let cache = self.reader_cache();
         let Some(all) = cache.readers_world_bbox else {
-            return false;
+            return 0;
         };
-        let all_dev = view.transform_rect_bbox(all);
-        if !(all_dev.x0 <= rect.x1 && rect.x0 <= all_dev.x1 && all_dev.y0 <= rect.y1 && rect.y0 <= all_dev.y1) {
-            return false;
+        let hits = |b: Rect| {
+            let d = view.transform_rect_bbox(b);
+            d.x0 <= rect.x1 && rect.x0 <= d.x1 && d.y0 <= rect.y1 && rect.y0 <= d.y1
+        };
+        if !hits(all) {
+            return 0;
         }
-        for &wb in &cache.reader_extents {
-            let db = view.transform_rect_bbox(wb);
-            if db.x0 <= rect.x1 && rect.x0 <= db.x1 && db.y0 <= rect.y1 && rect.y0 <= db.y1 {
-                return true;
-            }
-        }
-        false
+        cache.reader_extents.iter().filter(|b| hits(**b)).take(limit).count()
     }
 
     /// Where the touched records paint now, added to where they painted before.
@@ -2125,6 +2128,12 @@ impl Store {
     /// before the next patch: it uses the paint order the graph has now.
     pub fn dirty(&mut self, changes: &[Dirty], view: Affine, slop: f64) -> Vec<Rect> {
         self.dirty_with(changes, view, slop, true)
+    }
+
+    /// `dirty` with every reader's reach worked out on the device under `view`, not from boxes
+    /// kept in page units: what a repair of a frame drawn under `view` redraws.
+    pub fn dirty_on(&mut self, changes: &[Dirty], view: Affine, slop: f64) -> Vec<Rect> {
+        self.dirty_with(changes, view, slop, false)
     }
 
     /// `dirty`, with the readers' page boxes kept a revision (`cached`) or worked out afresh.
@@ -2272,6 +2281,11 @@ impl Store {
                 .map_or(box_rect, |cb| cb.union(box_rect));
             let device = view * self.world(id);
             let paint = device.transform_rect_bbox(b);
+            // What it samples on the device: under a skew or a non-uniform scale the local halo
+            // mapped through the transform falls short on the compressed axis.
+            let [sa, sb, sc, sd, ..] = device.as_coeffs();
+            let stretch = (sa.abs() + sc.abs()).max(sb.abs() + sd.abs());
+            let reach = r.device_reach(stretch).map_or(0.0, |r| r.ceil() + 2.0);
             // A reader's result passes through its own and enclosing layer effects.
             // Include that expanded output in damage and in later reader dependencies.
             let paints = self
@@ -2280,7 +2294,9 @@ impl Store {
             out.push(DirtyReader {
                 order,
                 end,
-                reads: device.transform_rect_bbox(b.inflate(halo, halo)),
+                reads: device
+                    .transform_rect_bbox(b.inflate(halo, halo))
+                    .union(paint.inflate(reach, reach)),
                 paints,
                 // Its own subtree's changes are above it, unless it reads (any of its reads)
                 // after its children are drawn.

@@ -609,6 +609,29 @@ impl Record {
             _ => acc,
         })
     }
+    /// How far past its device box its backdrop reads sample, in device pixels, at `scale`
+    /// device pixels per local unit (its largest stretch, as the reader halo planner takes):
+    /// blur kernels are isotropic on the device, and glass keeps a fixed device pad.
+    pub fn device_reach(&self, scale: f64) -> Option<f64> {
+        self.ops.iter().fold(None, |acc, op| {
+            let reach = match op {
+                Op::Read { halo, .. } => f64::from(*halo) * scale,
+                Op::Glass(g) => {
+                    let (s, pad) = crate::glass::halo_parts(g);
+                    f64::from(s) * scale + f64::from(pad)
+                }
+                Op::BackgroundBlur(b) => {
+                    f64::from(crate::blur::blur_reach(crate::blur::sigma_from_radius(b.radius))) * scale
+                }
+                Op::ProgressiveBlur(b) => {
+                    let r = b.start_radius.max(b.end_radius);
+                    f64::from(crate::blur::blur_reach(crate::blur::sigma_from_radius(r))) * scale
+                }
+                _ => return acc,
+            };
+            Some(acc.map_or(reach, |a: f64| a.max(reach)))
+        })
+    }
     /// Whether this record has a glass op (which writes only to output, never to backdrop).
     pub fn has_glass(&self) -> bool {
         self.ops.iter().any(|op| matches!(op, Op::Glass(_)))

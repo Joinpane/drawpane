@@ -1289,6 +1289,7 @@ async function replayEdits(
           coarse: out.coarse,
           pending: out.pending,
           glassOps: out.glass_ops,
+          submits: out.submits,
         };
         requireOk(out);
         await engine.gpuFinished?.();
@@ -1316,16 +1317,23 @@ async function replayEdits(
       const dragged = await makeEngine();
       const replay = await makeEngine();
       try {
-        if (!(await settle(dragged)).stats.exact) throw new Error("the drag must start exact");
+        const start = await settle(dragged);
+        if (!start.stats.exact) throw new Error("the drag must start exact");
         const frames = [];
-        let moved: Uint8Array = new Uint8Array();
+        let moved: Uint8Array = start.last;
         for (const patch of patches) {
           requireOk(dragged.apply(new Uint8Array(patch)));
           requireOk(replay.apply(new Uint8Array(patch)));
           const stats = await draw(dragged, true, 4);
+          const before = moved;
           moved = await pixels(dragged);
           await draw(replay, false, 0);
-          frames.push({ ...stats, error: diff(moved, await pixels(replay)) });
+          // `held`: the picture on screen stayed byte for byte.
+          frames.push({
+            ...stats,
+            error: diff(moved, await pixels(replay)),
+            held: diff(moved, before) === 0,
+          });
         }
         const release = await settle(dragged);
         return {
@@ -1986,17 +1994,24 @@ for (const build of ["browser", "webgl"] as const) {
     }
 
     test("a glass card that jumps far mid-drag keeps repairing exactly", async ({ page }) => {
-      // One move's damage covers most of the view: it must not leave the rest of the drag on
-      // cheaper glass (review of #394, P1a).
+      // One move's damage is over 3 Mpx on a 2880 x 1800 view, past the cap #394 first had: it
+      // must not leave the rest of the drag on cheaper glass (review of #394, P1a).
+      test.setTimeout(240_000);
       const { list } = glassCardPage();
-      const moves: [number, number][] = [
-        [67, 53],
-        [300, 200],
-        [307, 203],
-        [314, 206],
-        [321, 209],
-      ];
-      const { frames, release } = await dragReplay(page, build, list, 101, moves, 2);
+      const patches = (
+        [
+          [67, 53],
+          [1100, 690],
+          [1107, 693],
+          [1114, 696],
+        ] as const
+      ).map(([x, y], k) => {
+        const patch = new ListWriter(k + 1, k + 2);
+        patch.transform(101, [1, 0, 0, 1, x, y]);
+        return [...patch.finish()];
+      });
+      const view: ReplayView = { size: [1440, 900], zoom: 1, x: 0, y: 0, dpr: 2 };
+      const { frames, release } = await replayEdits(page, build, list, patches, view);
       const details = JSON.stringify({ frames, release });
       for (const frame of frames) {
         expect(frame, details).toMatchObject({ exact: true, coarse: 0, pending: 0 });
@@ -2004,6 +2019,131 @@ for (const build of ["browser", "webgl"] as const) {
       }
       expect(release.exact, details).toBe(true);
       expect(release.correction, details).toBeLessThanOrEqual(2);
+    });
+
+    test("a reader under a non-uniform scale is repaired where its kernel samples", async ({
+      page,
+    }) => {
+      // The blur's kernel is isotropic on the device, while its local halo mapped through
+      // [0.1, 0, 0, 10] shrinks along x: an edit between the two reaches it (review of #394, P1).
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      const rect = (w: number, h: number, ops: WireRecord["ops"]): WireRecord => ({
+        flags: 0,
+        transform: [1, 0, 0, 1, 0, 0],
+        opacity: 1,
+        width: w,
+        height: h,
+        coarseBelow: 0,
+        reach: 0,
+        unsupported: 0,
+        paths: [{ kind: "rect", w, h, radii: [0, 0, 0, 0], smoothing: 0 }],
+        ops,
+        coarse: [],
+      });
+      const fill = (color: [number, number, number, number]): WireRecord["ops"] => [
+        { op: "fill", path: 0, evenOdd: false, paint: { kind: "solid", color } },
+      ];
+      list.set(1, ROOT, rect(365, 235, fill([0, 0, 0, 1])));
+      const source = rect(16, 54, fill([1, 1, 1, 1]));
+      list.set(2, ROOT, { ...source, transform: [1, 0, 0, 1, 157, 87] });
+      list.set(3, ROOT, {
+        ...rect(530, 7, [{ op: "backgroundBlur", paths: [0], evenOdd: false, radius: 32 }]),
+        transform: [0.1, 0, 0, 10, 185, 80],
+      });
+      const patches = [130, 147, 157].map((x, k) => {
+        const patch = new ListWriter(k + 1, k + 2);
+        patch.set(2, ROOT, {
+          ...source,
+          transform: [1, 0, 0, 1, x, 87],
+          ops: fill([1, k === 2 ? 0 : 1, 1, 1]),
+        });
+        return [...patch.finish()];
+      });
+      const view: ReplayView = { size: [365, 235], zoom: 1, x: 0, y: 0, dpr: 1 };
+      const { frames, release } = await replayEdits(page, build, [...list.finish()], patches, view);
+      const details = JSON.stringify({ frames, release });
+      for (const frame of frames) {
+        if (frame.exact) expect(frame.error, details).toBeLessThanOrEqual(2);
+        expect(frame.coarse, details).toBe(0);
+      }
+      expect(
+        frames.every((f) => f.exact),
+        details,
+      ).toBe(true);
+      expect(release.exact, details).toBe(true);
+      expect(release.error, details).toBeLessThanOrEqual(2);
+    });
+
+    test("a repair too costly for a frame keeps the last exact picture until the drag rests", async ({
+      page,
+    }) => {
+      // Ninety blur readers between two edited corners: replaying them all would block the main
+      // thread, so the picture on screen stays (nothing submitted, never cheaper glass), and the
+      // rest pipeline draws the new state exactly once the gesture rests (review of #394, P2).
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      const rect = (
+        x: number,
+        y: number,
+        w: number,
+        h: number,
+        ops: WireRecord["ops"],
+      ): WireRecord => ({
+        flags: 0,
+        transform: [1, 0, 0, 1, x, y],
+        opacity: 1,
+        width: w,
+        height: h,
+        coarseBelow: 0,
+        reach: 0,
+        unsupported: 0,
+        paths: [{ kind: "rect", w, h, radii: [4, 4, 4, 4], smoothing: 0 }],
+        ops,
+        coarse: [],
+      });
+      const fill = (color: [number, number, number, number]): WireRecord["ops"] => [
+        { op: "fill", path: 0, evenOdd: false, paint: { kind: "solid", color } },
+      ];
+      let id = 1;
+      list.set(id++, ROOT, rect(0, 0, 480, 320, fill([0.95, 0.9, 0.85, 1])));
+      for (let i = 0; i < 24; i++)
+        list.set(id++, ROOT, rect(i * 20, 0, 8, 320, fill([0.2, 0.4, 0.9, 1])));
+      const corner = (x: number, y: number) => rect(x, y, 24, 24, fill([0.9, 0.1, 0.2, 1]));
+      list.set(200, ROOT, corner(4, 4));
+      list.set(201, ROOT, corner(450, 290));
+      for (let row = 0; row < 9; row++) {
+        for (let col = 0; col < 10; col++) {
+          list.set(
+            300 + row * 10 + col,
+            ROOT,
+            rect(8 + col * 47, 8 + row * 34, 34, 22, [
+              { op: "backgroundBlur", paths: [0], evenOdd: false, radius: 6 },
+              ...fill([1, 1, 1, 0.3]),
+            ]),
+          );
+        }
+      }
+      const patches = [1, 2].map((k) => {
+        const patch = new ListWriter(k, k + 1);
+        patch.transform(200, [1, 0, 0, 1, 4 + 6 * k, 4]);
+        patch.transform(201, [1, 0, 0, 1, 450 - 6 * k, 290]);
+        return [...patch.finish()];
+      });
+      const view: ReplayView = { size: [480, 320], zoom: 1, x: 0, y: 0, dpr: 1 };
+      const { frames, release } = await replayEdits(page, build, [...list.finish()], patches, view);
+      const details = JSON.stringify({ frames, release });
+      for (const frame of frames) {
+        expect(frame, details).toMatchObject({
+          exact: false,
+          coarse: 0,
+          pending: 0,
+          submits: 0,
+          held: true,
+        });
+      }
+      expect(release.exact, details).toBe(true);
+      expect(release.error, details).toBeLessThanOrEqual(2);
     });
 
     for (const [what, nested] of [
