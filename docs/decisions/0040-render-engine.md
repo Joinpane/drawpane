@@ -1953,7 +1953,10 @@ motion prefix cache removed to pay for it. Review then measured that cache earni
 drags the repair can't take (an image still uploading) repaint all ordinary paint each frame
 without it, 1.5 to 9.0 ms per frame on SwiftShader WebGL2. Restoring it costs 1,943 B; the rest of
 the review's fixes about 460 B. 96 B came back from deriving a reader's device reach from its
-local one, and no other saving of size was found, so the module stands at 1,475,915 B.
+local one. Sizes also stopped depending on the machine: panic locations held the checkout's and
+the Cargo home's paths, whose lengths move the data every address in the code points at, so CI
+and Modal measured a few hundred gzipped bytes more than a local build of the same commit.
+`build.mjs` maps both to fixed names, and the module is 1,475,877 B wherever it's built.
 
 ### Measured on a T4 (three paired runs against main with #330)
 
