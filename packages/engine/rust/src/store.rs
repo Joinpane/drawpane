@@ -2112,47 +2112,17 @@ impl Store {
     /// its footprint on the device, enclosing layer effects' reach included. Only what the paint
     /// walk draws counts: nothing under a hidden or fully transparent layer, and only where every
     /// ancestor's clip and every mask over it can show it (an outline mask by its path, a picture
-    /// mask by what it paints, a device pixel to spare).
-    pub fn effects(&self, view: Affine) -> Vec<Effect> {
+    /// mask by what it paints, a device pixel to spare). A clip or a mask is looked at only when
+    /// an effect's walk reaches it, once a call, and a path keeps its bounds: the work grows with
+    /// the effects and their depth, never with paths or with layers no effect is under. None
+    /// once `past` says planning is out of time (asked before each effect).
+    pub fn effects(&self, view: Affine, past: &dyn Fn() -> bool) -> Option<Vec<Effect>> {
         let spare = 2.0 / view.determinant().abs().sqrt().max(1e-9);
-        // World rectangles a record's paint must fall in to show, each worked out once a call
-        // (a mask's or a clip's path can be long): `scope` maps a masked child to its mask's,
-        // `clips` a parent to its children's clip.
+        // World rectangles a record's paint must fall in to show, worked out the first time a
+        // walk reaches their parent: `clips` maps a parent to its children's clip (out of range
+        // when it has none), `scope` a masked child to its mask's.
         let mut covers: Vec<Rect> = Vec::new();
         let (mut scope, mut clips) = (HashMap::<u32, usize>::new(), HashMap::<u32, usize>::new());
-        for (&id, n) in &self.nodes {
-            if let Some(clip) = self.children_clip(&n.record).filter(|_| id != ROOT) {
-                covers.push(bbox(self.world(id), clip));
-                clips.insert(id, covers.len() - 1);
-            }
-            if !self.parent_has_mask(id) {
-                continue;
-            }
-            // A mask covers the siblings after it, up to one that ends it.
-            let mut mask = None;
-            for &c in &n.children {
-                let Some(r) = self.nodes.get(&c).map(|n| &n.record).filter(|r| !r.hidden()) else {
-                    continue;
-                };
-                if r.is_mask() {
-                    // An outline mask covers its path, a picture mask what it paints.
-                    let cover = if r.is_picture_mask() {
-                        self.world_extent(c)
-                    } else {
-                        r.entry_bounds(0, &|g| self.glyphs.bounds(g))
-                            .map(|b| bbox(self.world(c), b))
-                    };
-                    mask = cover.map(|m| {
-                        covers.push(m.inflate(spare, spare));
-                        covers.len() - 1
-                    });
-                } else if r.ends_mask() {
-                    mask = None;
-                } else if let Some(i) = mask {
-                    scope.insert(c, i);
-                }
-            }
-        }
         let mut out = Vec::new();
         'nodes: for (&id, node) in &self.nodes {
             let r = &node.record;
@@ -2169,7 +2139,13 @@ impl Store {
                     _ => 0,
                 };
             }
-            let Some(mut e) = self.world_extent(id).filter(|_| passes > 0 && id != ROOT) else {
+            if passes == 0 || id == ROOT {
+                continue;
+            }
+            if past() {
+                return None;
+            }
+            let Some(mut e) = self.world_extent(id) else {
                 continue;
             };
             // Outward, as the paint walk composites it: a mask and its parent's clip cut what
@@ -2183,14 +2159,55 @@ impl Store {
                 if c.record.hidden() || c.record.opacity <= 0.0 {
                     continue 'nodes;
                 }
+                let clip = *clips.entry(c.parent).or_insert_with(|| {
+                    let Some(p) = self.nodes.get(&c.parent) else {
+                        return usize::MAX;
+                    };
+                    // A mask covers the siblings after it, up to one that ends it.
+                    let mut mask = None;
+                    let masked = if self.parent_has_mask(c.parent) {
+                        &p.children[..]
+                    } else {
+                        &[]
+                    };
+                    for &k in masked {
+                        let Some(r) = self.nodes.get(&k).map(|n| &n.record).filter(|r| !r.hidden()) else {
+                            continue;
+                        };
+                        if r.is_mask() {
+                            // An outline mask covers its path, a picture mask what it paints.
+                            let cover = if r.is_picture_mask() {
+                                self.world_extent(k)
+                            } else {
+                                r.entry_bounds(0, &|g| self.glyphs.bounds(g))
+                                    .map(|b| bbox(self.world(k), b))
+                            };
+                            mask = cover.map(|m| {
+                                covers.push(m.inflate(spare, spare));
+                                covers.len() - 1
+                            });
+                        } else if r.ends_mask() {
+                            mask = None;
+                        } else if let Some(i) = mask {
+                            scope.insert(k, i);
+                        }
+                    }
+                    match self.children_clip(&p.record).filter(|_| c.parent != ROOT) {
+                        Some(clip) => {
+                            covers.push(bbox(self.world(c.parent), clip));
+                            covers.len() - 1
+                        }
+                        None => usize::MAX,
+                    }
+                });
                 if let Some(&i) = scope.get(&at) {
                     e = e.intersect(covers[i]);
                 }
                 if c.parent != ROOT
                     && let Some(p) = self.nodes.get(&c.parent).map(|p| &p.record)
                 {
-                    if let Some(&i) = clips.get(&c.parent) {
-                        e = e.intersect(covers[i]);
+                    if let Some(&cover) = covers.get(clip) {
+                        e = e.intersect(cover);
                     }
                     let mut pad = p.post_dirty_pad();
                     if p.blend != 0 || (p.isolate() && p.opacity < 1.0) {
@@ -2212,7 +2229,7 @@ impl Store {
                 });
             }
         }
-        out
+        Some(out)
     }
 
     /// Where the touched records paint now, added to where they painted before.

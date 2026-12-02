@@ -1536,6 +1536,462 @@ function movesOf(id: number, xs: number[], y: number, from = 1): number[][] {
   });
 }
 
+/** A `w` x `h` box outline drawn with `n` vertices: a long path that bounds like a short one. */
+function longOutline(w: number, h: number, n: number): PathData {
+  const path = new PathData();
+  for (let i = 0; i < n; i++) {
+    const side = Math.floor((i / n) * 4);
+    const t = (i / n) * 4 - side;
+    const x = side === 0 ? t * w : side === 1 ? w : side === 2 ? (1 - t) * w : 0;
+    const y = side === 0 ? 0 : side === 1 ? t * h : side === 2 ? h : (1 - t) * h;
+    if (i === 0) path.moveTo(x, y);
+    else path.lineTo(x, y);
+  }
+  return path.close();
+}
+
+/** A seeded pseudo-random generator (mulberry32): numbers in [0, 1). */
+function seeded(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+type Box = [x: number, y: number, w: number, h: number];
+type DeviceBox = [x0: number, y0: number, x1: number, y1: number];
+
+/** The paper and stripes the drag repair's tests draw over (ids 1 and 10-33). */
+function stripes(set: (id: number, record: WireRecord) => void) {
+  set(1, wireRect(0, 0, 480, 320, [solidFill([0.92, 0.87, 0.75, 1])]));
+  for (let i = 0; i < 24; i++) {
+    const color: [number, number, number, number] = i % 2 ? [0.1, 0.2, 0.8, 1] : [0.9, 0.2, 0.1, 1];
+    set(10 + i, wireRect(20 * i, 0, 8, 320, [solidFill(color)]));
+  }
+}
+
+/**
+ * Where a drag sweeping `sweep` may change pixels in a 480 x 320 view at zoom 1, as one device
+ * box: the sweep and, until none is left, every reader within its reach of the box (taken in
+ * whole, as coarse readers are). Generous: readers' boxes unclipped, reach to spare, a margin
+ * past anti-aliasing. A repair's damage, any call's, stays inside it.
+ */
+function damageOf(sweep: Box, readers: { box: Box; reach: number }[]): DeviceBox {
+  const m = 6;
+  let d: DeviceBox = [sweep[0] - m, sweep[1] - m, sweep[0] + sweep[2] + m, sweep[1] + sweep[3] + m];
+  for (let grown = true; grown; ) {
+    grown = false;
+    for (const {
+      box: [x, y, w, h],
+      reach,
+    } of readers) {
+      const k = reach + m;
+      if (x - k >= d[2] || d[0] >= x + w + k || y - k >= d[3] || d[1] >= y + h + k) continue;
+      const next: DeviceBox = [
+        Math.min(d[0], x - m),
+        Math.min(d[1], y - m),
+        Math.max(d[2], x + w + m),
+        Math.max(d[3], y + h + m),
+      ];
+      if (next.some((v, i) => v !== d[i])) [d, grown] = [next, true];
+    }
+  }
+  return [
+    Math.max(0, Math.floor(d[0])),
+    Math.max(0, Math.floor(d[1])),
+    Math.min(480, Math.ceil(d[2])),
+    Math.min(320, Math.ceil(d[3])),
+  ];
+}
+
+/** How far a small glass lens's backdrop reads reach, with room to spare. */
+const GLASS_REACH = 64;
+
+/**
+ * Drags on one engine through `gestures` as the editor does (exact at rest, moving frames with a
+ * 4 ms budget, each gesture released until exact), and on a twin engine given the same patches.
+ * The scene and its twin are served to the page (they can be tens of megabytes). On the drag's
+ * engine, the clock jumps 12 ms at the `warps[k]`th read of move `k`'s frame and stays ahead: a
+ * stall at a chosen point of the call. Answers for every frame its stats, its render-call time
+ * and the twin's, whether it held the picture, and its largest channel difference outside
+ * `damage` from the frame the gesture started at; and for every release whether it settled
+ * exact (both engines), that difference over its frames, and its difference from the twin's.
+ * The drag must start exact unless `inexact` (a scene the rest pipeline can't settle).
+ */
+async function probeDrag(
+  page: Page,
+  build: GpuBuild,
+  probe: {
+    scene: Uint8Array | number[];
+    twin: Uint8Array | number[];
+    gestures: { patches: number[][]; warps?: Record<number, number> }[];
+    damage: DeviceBox;
+    inexact?: boolean;
+  },
+) {
+  await openEngine(page, build);
+  for (const [path, list] of [
+    ["probe-scene", probe.scene],
+    ["probe-twin", probe.twin],
+  ] as const) {
+    const body = Buffer.from(list instanceof Uint8Array ? list : Uint8Array.from(list));
+    await page.route(`${origin}/${path}`, (route) =>
+      route.fulfill({ body, contentType: "application/octet-stream" }),
+    );
+  }
+  const expectedBackend = build === "webgl" ? "webgl2" : "webgpu";
+  return page.evaluate(
+    async ({ gestures, damage, inexact, expectedBackend }) => {
+      const rawNow = performance.now.bind(performance);
+      let [warpAt, reads, ahead] = [0, 0, 0];
+      Object.defineProperty(Performance.prototype, "now", {
+        configurable: true,
+        value: () => {
+          if (warpAt && ++reads === warpAt) ahead += 12;
+          return rawNow() + ahead;
+        },
+      });
+      const name = "/engine.js";
+      const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
+      await glue.default({ module_or_path: "/engine_bg.wasm" });
+      const requireOk = (out: { ok: boolean; message: string; free(): void }) => {
+        const { ok, message } = out;
+        out.free();
+        if (!ok) throw new Error(message);
+      };
+      const makeEngine = async (path: string) => {
+        const list = new Uint8Array(await (await fetch(path)).arrayBuffer());
+        const engine = new glue.Engine(0, 0);
+        const device = await glue.createGpu(null, 0);
+        try {
+          if (!device.ok) throw new Error(device.message);
+          if (device.backend !== expectedBackend)
+            throw new Error(`expected backend ${expectedBackend}, got ${device.backend}`);
+          if (!engine.attachGpu || !engine.renderGpu || !engine.gpuPixels)
+            throw new Error("the browser glue has no GPU entry points");
+          requireOk(engine.attachGpu(device));
+        } finally {
+          device.free();
+        }
+        requireOk(engine.apply(list));
+        return engine;
+      };
+      type Engine = Awaited<ReturnType<typeof makeEngine>>;
+      const bg = new Float32Array([1, 1, 1, 1]);
+      const draw = async (engine: Engine, moving: boolean, warp = 0) => {
+        [warpAt, reads] = [warp, 0];
+        const t0 = rawNow();
+        const out = engine.renderGpu?.(480, 320, 1, 0, 0, 1, bg, moving, moving ? 4 : 8, true);
+        const ms = rawNow() - t0;
+        warpAt = 0;
+        if (!out) throw new Error("no GPU renderer");
+        const stats = { ms, plan: out.plan, exact: out.exact };
+        requireOk(out);
+        await engine.gpuFinished?.();
+        return stats;
+      };
+      const pixels = async (engine: Engine) => {
+        const out = await engine.gpuPixels?.();
+        if (!(out instanceof Uint8Array)) throw new Error(out?.message ?? "no GPU readback");
+        return out;
+      };
+      const diff = (a: Uint8Array, b: Uint8Array, outside = false) => {
+        let max = 0;
+        for (let y = 0; y < 320; y++) {
+          for (let x = 0; x < 480; x++) {
+            if (outside && x >= damage[0] && x < damage[2] && y >= damage[1] && y < damage[3])
+              continue;
+            const i = (y * 480 + x) * 4;
+            for (let c = 0; c < 4; c++)
+              max = Math.max(max, Math.abs((a[i + c] ?? 0) - (b[i + c] ?? 0)));
+          }
+        }
+        return max;
+      };
+      // Rest frames until exact; the largest difference outside the damage from `from` on the way.
+      const settle = async (engine: Engine, from?: Uint8Array) => {
+        let [stats, calls, outside] = [await draw(engine, false), 1, 0];
+        for (;;) {
+          const shown = await pixels(engine);
+          if (from) outside = Math.max(outside, diff(shown, from, true));
+          if (stats.exact || calls >= 60) return { exact: stats.exact, calls, outside, shown };
+          [stats, calls] = [await draw(engine, false), calls + 1];
+        }
+      };
+      const dragged = await makeEngine("/probe-scene");
+      const twin = await makeEngine("/probe-twin");
+      try {
+        let [start, twinStart] = [await settle(dragged), await settle(twin)];
+        if (!inexact && (!start.exact || !twinStart.exact))
+          throw new Error("the drag must start exact");
+        const out = [];
+        for (const gesture of gestures) {
+          const frames = [];
+          let before = start.shown;
+          for (const [k, patch] of gesture.patches.entries()) {
+            requireOk(dragged.apply(new Uint8Array(patch)));
+            requireOk(twin.apply(new Uint8Array(patch)));
+            const stats = await draw(dragged, true, gesture.warps?.[k] ?? 0);
+            const shown = await pixels(dragged);
+            const twinMs = (await draw(twin, true)).ms;
+            frames.push({
+              ...stats,
+              twinMs,
+              held: diff(shown, before) === 0,
+              outside: diff(shown, start.shown, true),
+            });
+            before = shown;
+          }
+          const release = await settle(dragged, start.shown);
+          const twinRelease = await settle(twin);
+          out.push({
+            frames,
+            release: {
+              exact: release.exact && twinRelease.exact,
+              calls: release.calls,
+              outside: release.outside,
+              error: diff(release.shown, twinRelease.shown),
+            },
+          });
+          [start, twinStart] = [release, twinRelease];
+        }
+        return out;
+      } finally {
+        dragged.free();
+        twin.free();
+      }
+    },
+    { gestures: probe.gestures, damage: probe.damage, inexact: probe.inexact, expectedBackend },
+  );
+}
+
+/** The middle of `values`. */
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)] ?? Number.NaN;
+}
+
+/**
+ * A small random drag scene (seeded) for the drag repair's generated test, over the stripes: a
+ * bar dragged among lenses and backdrop blurs, sometimes in a layer-blurred group; a lens in a
+ * frame clipped by a long path, one under an outline mask drawn with a long path, one in nested
+ * layer blurs; glass far from the drag; outline masks with long paths that mask nothing; and,
+ * in the scene only (not its twin), 40 hidden layers clipped by 100,000-vertex paths, some with
+ * lenses inside, and hidden masks: 4.4 million vertices a drag must never scan. Answers both lists, the drag there and back (the way back
+ * with clock jumps at random reads of random moves, three moves in a row at least), and the
+ * device box every change and every reader it reaches stays in (`damageOf`).
+ */
+function randomDragScene(seed: number) {
+  const random = seeded(seed);
+  const int = (lo: number, hi: number) => lo + Math.floor(random() * (hi - lo + 1));
+  const children: WireRecord["ops"] = [{ op: "children" }];
+  const clip: WireRecord["ops"] = [
+    { op: "clip", path: 0, evenOdd: false },
+    { op: "children" },
+    { op: "unclip" },
+  ];
+  const blurred = (radius: number, ops = children) =>
+    wireRect(0, 0, 0, 0, ops, { flags: FLAG.post, postEffects: [{ kind: "layerBlur", radius }] });
+  // Layer-blur spread past what's blurred (2.25 radius + 6), to spare.
+  const spread = (radius: number) => 2.5 * radius + 8;
+  // Visible long paths are drawn every frame (as on main): long enough to cost a scan, short
+  // enough that drawing them doesn't swamp the timing. Hidden ones are never drawn.
+  const outline = { kind: "path" as const, path: longOutline(100, 36, 20_000) };
+  const hiddenClip = { kind: "path" as const, path: longOutline(100, 36, 100_000) };
+  for (;;) {
+    const scene = new ListWriter(0xffffffff, 1);
+    const twin = new ListWriter(0xffffffff, 1);
+    scene.reset();
+    twin.reset();
+    const both = (id: number, parent: number, record: WireRecord) => {
+      scene.set(id, parent, record);
+      twin.set(id, parent, record);
+    };
+    stripes((id, record) => both(id, ROOT, record));
+    const readers: { box: Box; reach: number }[] = [];
+    let id = 100;
+    // A lens (or a backdrop blur) of `w` x `h` at page (x, y), in `parent` placed at page
+    // `at`, spread `pad` by layer blurs around it.
+    const reader = (parent: number, at: [number, number], box: Box, pad = 0) => {
+      const [x, y, w, h] = box;
+      const radius = int(4, 10);
+      const blur = random() < 0.3;
+      both(
+        id++,
+        parent,
+        blur
+          ? wireRect(x - at[0], y - at[1], w, h, [blurOp(radius), solidFill([1, 1, 1, 0.05])])
+          : smallGlass(x - at[0], y - at[1], w, h),
+      );
+      readers.push({
+        box: [x - pad, y - pad, w + 2 * pad, h + 2 * pad],
+        reach: blur ? 3 * radius + 16 : GLASS_REACH,
+      });
+    };
+    // Near the drag: x 20-230.
+    const near = (w: number, h: number, cy: number): Box => [
+      int(20, 230 - w),
+      Math.max(10, Math.min(310 - h, cy + int(-70, 40))),
+      w,
+      h,
+    ];
+    const [x0, y0] = [int(40, 90), int(60, 200)];
+    const xs = [x0];
+    const ys = [y0];
+    for (let k = 0; k < 8; k++) {
+      xs.push((xs.at(-1) ?? x0) + int(4, 9));
+      ys.push(Math.max(10, Math.min(270, (ys.at(-1) ?? y0) + int(-3, 3))));
+    }
+    const bar = () => wireRect(x0, y0, 14, 36, [solidFill([0.99, 0.8, 0.07, 1])]);
+    let barPad = 0;
+    const placeBar = () => {
+      if (random() < 0.4) {
+        const radius = int(3, 8);
+        both(99, ROOT, blurred(radius));
+        both(2, 99, bar());
+        barPad = spread(radius);
+      } else both(2, ROOT, bar());
+    };
+    const barFirst = random() < 0.5;
+    if (barFirst) placeBar();
+    for (let n = int(1, 3); n > 0; n--) reader(ROOT, [0, 0], near(int(36, 80), int(36, 80), y0));
+    if (random() < 0.7) {
+      // A frame clipped by a long path, a lens in it.
+      const [fx, fy, fw, fh] = near(int(60, 100), int(50, 90), y0);
+      const frame = id++;
+      both(
+        frame,
+        ROOT,
+        wireRect(fx, fy, fw, fh, clip, {
+          paths: [{ kind: "path", path: longOutline(fw, fh, 20_000) }],
+        }),
+      );
+      reader(frame, [fx, fy], [fx + int(-20, 20), fy + int(-10, 20), int(36, 70), int(36, 60)]);
+    }
+    if (random() < 0.7) {
+      // An outline mask drawn with a long path, a lens under it.
+      const [mx, my] = near(100, 36, y0);
+      both(
+        id++,
+        ROOT,
+        wireRect(mx, my, 100, 36, [], {
+          flags: FLAG.mask,
+          mask: MASK.outlineShapeNonZero,
+          paths: [outline],
+        }),
+      );
+      reader(ROOT, [0, 0], [mx + int(-10, 60), my + int(-20, 10), int(36, 60), int(36, 60)]);
+      both(id++, ROOT, wireRect(0, 0, 1, 1, [], { flags: FLAG.endsMask }));
+    }
+    if (random() < 0.7) {
+      // A lens in nested layer blurs, the outer one clipped.
+      const [r1, r2] = [int(4, 12), int(4, 12)];
+      const box = near(int(36, 70), int(36, 70), y0);
+      const [outer, inner] = [id++, id++];
+      both(
+        outer,
+        ROOT,
+        wireRect(box[0] - 30, box[1] - 30, box[2] + 60, box[3] + 60, clip, {
+          flags: FLAG.post,
+          postEffects: [{ kind: "layerBlur", radius: r1 }],
+        }),
+      );
+      both(
+        inner,
+        outer,
+        wireRect(30 - box[0], 30 - box[1], 0, 0, children, {
+          flags: FLAG.post,
+          postEffects: [{ kind: "layerBlur", radius: r2 }],
+        }),
+      );
+      reader(inner, [0, 0], box, spread(r1) + spread(r2));
+    }
+    if (!barFirst) placeBar();
+    // Far from the drag: x 340-410.
+    const far: Box[] = [];
+    for (let n = int(1, 2); n > 0; n--) {
+      const box: Box = [int(340, 410), int(20, 250), int(50, 64), int(50, 64)];
+      far.push(box);
+      reader(ROOT, [0, 0], box);
+    }
+    // Masks that mask nothing, far off the page.
+    for (let n = 0; n < 6; n++) {
+      both(
+        id++,
+        ROOT,
+        wireRect(1500, 85, 100, 36, [], {
+          flags: FLAG.mask,
+          mask: MASK.outlineShapeNonZero,
+          paths: [outline],
+        }),
+      );
+    }
+    // In the scene only: hidden layers clipped by long paths, in view and out of it.
+    for (let n = 0; n < 40; n++) {
+      const group = 2000 + 2 * n;
+      const [hx, hy] = n % 2 ? [int(0, 380), int(0, 280)] : [1500 + n, 85];
+      scene.set(
+        group,
+        ROOT,
+        wireRect(hx, hy, 100, 36, clip, { flags: FLAG.hidden, paths: [hiddenClip] }),
+      );
+      if (n % 4 === 1) scene.set(group + 1, group, smallGlass(10, 0, 50, 36));
+    }
+    for (let n = 0; n < 4; n++) {
+      scene.set(
+        2100 + n,
+        ROOT,
+        wireRect(int(0, 380), int(0, 280), 100, 36, [], {
+          flags: FLAG.hidden | FLAG.mask,
+          mask: MASK.outlineShapeNonZero,
+          paths: [hiddenClip],
+        }),
+      );
+    }
+    const sweep: Box = [
+      Math.min(...xs) - barPad,
+      Math.min(...ys) - barPad,
+      Math.max(...xs) - Math.min(...xs) + 14 + 2 * barPad,
+      Math.max(...ys) - Math.min(...ys) + 36 + 2 * barPad,
+    ];
+    const damage = damageOf(sweep, readers);
+    // Glass wholly out of the damage's reach must exist, or nothing could show a flash.
+    const untouched = far.filter(([x, y, w, h]) => {
+      const k = GLASS_REACH + 6;
+      return (
+        x - k >= damage[2] || damage[0] >= x + w + k || y - k >= damage[3] || damage[1] >= y + h + k
+      );
+    });
+    if (untouched.length === 0) continue;
+    const patch = (k: number, x: number, y: number) => {
+      const p = new ListWriter(k, k + 1);
+      p.transform(2, [1, 0, 0, 1, x, y]);
+      return [...p.finish()];
+    };
+    const there = xs.slice(1).map((x, k) => patch(k + 1, x, ys[k + 1] ?? y0));
+    const back = xs
+      .slice(0, -1)
+      .reverse()
+      .map((x, k) => patch(k + 9, x, ys[xs.length - 2 - k] ?? y0));
+    const warps: Record<number, number> = {};
+    const run = int(0, back.length - 3);
+    for (let k = 0; k < back.length; k++) {
+      if (random() < 0.5 || (k >= run && k < run + 3)) warps[k] = int(1, 12);
+    }
+    return {
+      scene: scene.finish(),
+      twin: twin.finish(),
+      gestures: [{ patches: there }, { patches: back, warps }],
+      damage,
+      untouched,
+    };
+  }
+}
+
 /** A patterned backdrop with glass cards extending beyond the initial camera. */
 function stripedGlassPage(): number[] {
   const list = new ListWriter(0xffffffff, 1);
@@ -2508,7 +2964,7 @@ for (const build of ["browser", "webgl"] as const) {
       // The review of #394 (re-check 5, P1): the planner bounded the same 120,000-vertex outline
       // once per lens under it, about 290 ms a frame for 475 offscreen lenses, and a frame then
       // flickered between retained tiles and a whole frame. A mask's and a clip's bounds are
-      // worked out once a repair now.
+      // worked out once a repair now, and a path keeps its bounds (re-check 6).
       test.setTimeout(240_000);
       const list = new ListWriter(0xffffffff, 1);
       list.reset();
@@ -2523,17 +2979,7 @@ for (const build of ["browser", "webgl"] as const) {
       list.set(2, ROOT, wireRect(18, 89, 10, 11, [solidFill([0.99, 0.8, 0.07, 1])]));
       list.set(101, ROOT, smallGlass(27, 83, 24, 24));
       // A 100 x 36 outline drawn with 120,000 vertices, far to the right.
-      const outline = new PathData();
-      const n = 120_000;
-      for (let i = 0; i < n; i++) {
-        const side = Math.floor((i / n) * 4);
-        const t = (i / n) * 4 - side;
-        const x = side === 0 ? t * 100 : side === 1 ? 100 : side === 2 ? (1 - t) * 100 : 0;
-        const y = side === 0 ? 0 : side === 1 ? t * 36 : side === 2 ? 36 : (1 - t) * 36;
-        if (i === 0) outline.moveTo(x, y);
-        else outline.lineTo(x, y);
-      }
-      outline.close();
+      const outline = longOutline(100, 36, 120_000);
       list.set(
         102,
         ROOT,
@@ -2613,6 +3059,184 @@ for (const build of ["browser", "webgl"] as const) {
       expect(release.exact, details).toBe(true);
       expect(release.error, details).toBeLessThanOrEqual(2);
     });
+
+    // Two lenses over the stripes, a bar dragged under the near one; the far one is never in
+    // reach. `extra` adds the scene's own records (ids from 1000).
+    const twoLenses = (extra?: (list: ListWriter) => void) => {
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      stripes((id, record) => list.set(id, ROOT, record));
+      list.set(101, ROOT, smallGlass(105, 80, 66, 64));
+      list.set(103, ROOT, smallGlass(390, 200, 64, 64));
+      list.set(2, ROOT, wireRect(95, 105, 18, 52, [solidFill([0.99, 0.8, 0.07, 1])]));
+      extra?.(list);
+      return [...list.finish()];
+    };
+    const twoLensDamage = (xs: number[], more: { box: Box; reach: number }[] = []) =>
+      damageOf(
+        [Math.min(95, ...xs), 105, Math.max(95, ...xs) - Math.min(95, ...xs) + 18, 52],
+        [
+          { box: [105, 80, 66, 64], reach: GLASS_REACH },
+          { box: [390, 200, 64, 64], reach: GLASS_REACH },
+          ...more,
+        ],
+      );
+
+    test("hidden layers clipped by long paths cost a drag nothing", async ({ page }) => {
+      // The review of #394 (re-check 6, P1): the planner bounded every record's clip, hidden
+      // ones included, on every move: 40 hidden layers clipped by 120,000-vertex paths took
+      // 24-43 ms a call (main 1-4 ms), and the first moves held the bar where it was. A clip is
+      // looked at only when a visible effect's walk reaches it now, and a path keeps its bounds.
+      test.setTimeout(240_000);
+      const clip: WireRecord["ops"] = [
+        { op: "clip", path: 0, evenOdd: false },
+        { op: "children" },
+        { op: "unclip" },
+      ];
+      const path = longOutline(100, 36, 120_000);
+      const xs = [100, 105, 110, 115];
+      const [result] = await probeDrag(page, build, {
+        scene: twoLenses((list) => {
+          for (let i = 0; i < 40; i++) {
+            list.set(
+              1000 + i,
+              ROOT,
+              wireRect(1500, 85, 100, 36, clip, {
+                flags: FLAG.hidden,
+                paths: [{ kind: "path", path }],
+              }),
+            );
+          }
+        }),
+        twin: twoLenses(),
+        gestures: [{ patches: movesOf(2, xs, 105) }],
+        damage: twoLensDamage(xs),
+      });
+      const details = JSON.stringify(result);
+      for (const frame of result?.frames ?? []) {
+        expect(frame, details).toMatchObject({ plan: 2, exact: true, held: false });
+        expect(frame.outside, details).toBeLessThanOrEqual(1);
+      }
+      const frames = result?.frames ?? [];
+      expect(frames.length, details).toBe(4);
+      expect(median(frames.map((f) => f.ms)), details).toBeLessThanOrEqual(
+        1.5 * median(frames.map((f) => f.twinMs)) + 4,
+      );
+      expect(result?.release.exact, details).toBe(true);
+      expect(result?.release.outside, details).toBeLessThanOrEqual(1);
+      expect(result?.release.error, details).toBeLessThanOrEqual(2);
+    });
+
+    const untouchedGlass = {
+      natural: "offscreen outline masks",
+      mixed: "overruns after holds and whole frames",
+      reset: "a hold carried past release",
+      apron: "the retained tiles drawing a reader past the largest apron",
+    } as const;
+    for (const kind of ["natural", "mixed", "reset", "apron"] as const) {
+      test(`untouched glass never flashes: ${untouchedGlass[kind]}`, async ({ page }) => {
+        // The review of #394 (re-check 6, P2): after two held calls the drag fell back to the
+        // retained tiles, which redrew whole tiles: the far lens flashed coarse (3,961 px, up to
+        // 197/255). So did 24 offscreen outline masks drawn with 120,000-vertex paths (every
+        // call overran bounding them), an overrun after an exact whole frame (the held count
+        // survived it), and the first overrun of a gesture after one that only held. Now the
+        // frame on screen stays outside the damage whichever way a frame is drawn, the count
+        // starts over on every shown frame and at release, and the third call plans in full.
+        // A small backdrop blur reaching past the largest apron sends every move to the tiles
+        // (SwiftShader's software adapter never settles it exact: the drag starts inexact).
+        test.setTimeout(240_000);
+        const wide = (list: ListWriter) =>
+          list.set(1000, ROOT, wireRect(200, 40, 40, 40, [blurOp(1500)]));
+        const xs = Array.from({ length: 9 }, (_, i) => 100 + 5 * i);
+        const path = longOutline(100, 36, 120_000);
+        const masks = (list: ListWriter) => {
+          for (let i = 0; i < 24; i++) {
+            list.set(
+              1000 + i,
+              ROOT,
+              wireRect(1500, 85, 100, 36, [], {
+                flags: FLAG.mask,
+                mask: MASK.outlineShapeNonZero,
+                paths: [{ kind: "path", path }],
+              }),
+            );
+          }
+        };
+        // The clock jumps 12 ms at the fifth read of a call, where 3a658c87 and b28ed08e read
+        // the planning cutoff.
+        const gestures =
+          kind === "natural" || kind === "apron"
+            ? [{ patches: movesOf(2, xs, 105) }]
+            : kind === "mixed"
+              ? [{ patches: movesOf(2, xs, 105), warps: { 0: 5, 1: 5, 2: 5, 4: 5, 6: 5, 8: 5 } }]
+              : [
+                  // Released after two held moves, then a jump on the next gesture's first.
+                  { patches: movesOf(2, [100, 105], 105), warps: { 0: 5, 1: 5 } },
+                  { patches: movesOf(2, [110, 115, 120], 105, 3), warps: { 0: 5 } },
+                ];
+        const results = await probeDrag(page, build, {
+          scene: twoLenses(kind === "natural" ? masks : kind === "apron" ? wide : undefined),
+          twin: twoLenses(kind === "apron" ? wide : undefined),
+          gestures,
+          damage: twoLensDamage(
+            xs,
+            kind === "apron" ? [{ box: [200, 40, 40, 40], reach: 4000 }] : [],
+          ),
+          inexact: kind === "apron",
+        });
+        const details = JSON.stringify(results);
+        for (const { frames, release } of results) {
+          for (const frame of frames) expect(frame.outside, details).toBeLessThanOrEqual(1);
+          // Never held three calls in a row.
+          const held = frames.map((frame) => (frame.plan === 1 ? "h" : "-")).join("");
+          expect(held, details).not.toContain("hhh");
+          // Planning is quick: no call holds (drawing those masks is slow on main too, #396).
+          if (kind === "natural") for (const frame of frames) expect(frame.plan, details).toBe(2);
+          // Every move went to the tiles, never a repair's crop.
+          if (kind === "apron") for (const frame of frames) expect(frame.plan, details).not.toBe(2);
+          expect(release.outside, details).toBeLessThanOrEqual(1);
+          if (kind === "apron") continue;
+          expect(release.exact, details).toBe(true);
+          expect(release.error, details).toBeLessThanOrEqual(2);
+        }
+        // The jumps landed in planning (if not, recalibrate the read).
+        if (kind === "mixed" || kind === "reset")
+          expect(
+            results.flatMap((g) => g.frames).some((f) => f.plan === 1),
+            details,
+          ).toBe(true);
+      });
+    }
+
+    for (const seed of [1, 2, 3]) {
+      test(`generated drags keep untouched pixels, time and release (seed ${seed})`, async ({
+        page,
+      }) => {
+        // The review of #394 (re-check 6) found two more of the same kinds: planning work
+        // growing with paths and hidden layers, and frames that changed pixels the drag never
+        // reached. A random small scene (`randomDragScene`) dragged there without clock jumps
+        // and back with them, at random reads of random moves. Every frame keeps what's outside
+        // the damage; render calls take about what they take without the hidden layers; each
+        // release settles exact.
+        test.setTimeout(300_000);
+        const { scene, twin, gestures, damage, untouched } = randomDragScene(seed);
+        const results = await probeDrag(page, build, { scene, twin, gestures, damage });
+        const details = JSON.stringify({ seed, damage, untouched, results });
+        for (const { frames, release } of results) {
+          for (const frame of frames) expect(frame.outside, details).toBeLessThanOrEqual(1);
+          const held = frames.map((frame) => (frame.plan === 1 ? "h" : "-")).join("");
+          expect(held, details).not.toContain("hhh");
+          expect(release.exact, details).toBe(true);
+          expect(release.outside, details).toBeLessThanOrEqual(1);
+          expect(release.error, details).toBeLessThanOrEqual(2);
+        }
+        const there = results[0]?.frames ?? [];
+        expect(there.length, details).toBe(8);
+        expect(median(there.map((f) => f.ms)), details).toBeLessThanOrEqual(
+          1.5 * median(there.map((f) => f.twinMs)) + 4,
+        );
+      });
+    }
 
     test("a long chain of overlapping lenses plans a coarse repair in linear time", async ({
       page,

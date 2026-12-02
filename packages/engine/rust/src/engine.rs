@@ -541,6 +541,8 @@ impl Engine {
         }
         #[cfg(feature = "gpu-common")]
         if let Some(g) = self.gpu.as_mut() {
+            // What a repair kept of the frame on screen may have changed.
+            g.keep = None;
             each(&mut g.tiles);
             g.tiles.note_sharpened(&sharpened);
             // As the cache's inexact tiles above: a sliced frame's are drawn again.

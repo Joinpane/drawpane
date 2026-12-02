@@ -1961,6 +1961,14 @@ blur reach, exact scratch credit) added about 60 B more with wgpu-types compiled
 clears and copies, not in draw loops): CI built it to 1,475,443 B, and compute to 999,389 B. The
 fifth review's fixes (clip and mask bounds once a repair, footprints composited outward, planning
 overruns held) bring them to 1,475,776 B and 999,751 B on the x86_64 builder that matches CI.
+The sixth review's fixes (a path keeps its bounds, a clip or a mask is looked at only when an
+effect reaches it, and the present step keeps the frame on screen outside a repair's damage) add
+about 1 KB, paid for twice over. Naga's float math went through `num_traits::Float` without
+`std`, which links a second copy of libm (15.5 KB of WebAssembly) beside the one std already
+uses: `num-traits` with `std` drops it, 3.7 KB gzipped of `webgl`. In `compute`, the font parsing
+behind vello_encoding's glyph runs (skrifa, read-fonts) is linked but never runs, since glyphs
+reach it as outlines like every other path: compiled for size, it saves 6.2 KB gzipped. They
+build to 1,472,433 B and 993,420 B.
 
 Sizes also depended on the checkout. Panic locations held the Cargo home's path, and its length
 moves the data every address in the code points at: one commit measured 1,476,249 B on CI and
