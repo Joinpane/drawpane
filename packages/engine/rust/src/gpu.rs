@@ -888,15 +888,17 @@ pub enum Repair {
     /// A frame was presented: the repaired one, the one shown unchanged, or the one on screen
     /// again while the GPU catches up.
     Shown(Result<DrawStats>),
-    /// The frame on screen can't be repaired: an exact whole frame is drawn instead.
-    Whole,
     /// A limit stopped the crop: the retained tiles' moving path draws the frame, never a walk of
     /// the whole page in one call.
     Tiles,
 }
 
-/// Boxes a repair's exact region keeps at most: past them (`compact`), an exact whole frame.
+/// Boxes a repair's exact region keeps at most: past them (`compact`), the gesture keeps to the
+/// moving path.
 const REPAIR_KEPT: usize = 32;
+/// Copies from the frame on screen one repaired frame takes at most (`kept_copies`): past them,
+/// the gesture keeps to the moving path.
+const REPAIR_COPIES: usize = 64;
 /// Crops one repair draws at most: their boxes group the exact region's (`crop_groups`).
 const REPAIR_CROPS: usize = 8;
 
@@ -947,38 +949,30 @@ fn whole_readers(effects: &[Effect], exact: &mut Vec<IRect>, size: (u32, u32), p
     }
 }
 
-/// Merges boxes of `exact` two at a time, least added area first: where the box round both adds
-/// nothing, and while there are more than `REPAIR_KEPT`, where it meets no reader outside
-/// `exact` (the pixels it adds are then drawn as they are on screen, coarse readers or not).
-/// False if more than `REPAIR_KEPT` are left.
-fn compact(exact: &mut Vec<IRect>, effects: &[Effect], size: (u32, u32)) -> bool {
-    loop {
-        let mut outside = Vec::new();
-        for f in effects.iter().filter(|f| f.reader) {
-            let r = IRect::around(f.rect).clamp(size.0 as i32, size.1 as i32);
-            if !r.is_empty() && !exact.iter().any(|d| d.contains_rect(r)) {
-                outside.push(r);
-            }
-        }
-        let mut best: Option<(i64, usize, usize)> = None;
+/// Merges boxes of `exact` two at a time where the box round both adds no pixels. False if more
+/// than `REPAIR_KEPT` are left.
+fn compact(exact: &mut Vec<IRect>) -> bool {
+    'merge: loop {
         for i in 0..exact.len() {
             for j in i + 1..exact.len() {
                 let (a, b) = (exact[i], exact[j]);
-                let (u, both) = (a.union(b), a.intersect(b));
-                let added = area(u) - area(a) - area(b) + if both.is_empty() { 0 } else { area(both) };
-                if (added <= 0 || !outside.iter().any(|r| r.meets(u))) && best.is_none_or(|(c, ..)| added < c) {
-                    best = Some((added, i, j));
+                let both = a.intersect(b);
+                if area(a.union(b)) <= area(a) + area(b) - if both.is_empty() { 0 } else { area(both) } {
+                    let b = exact.swap_remove(j);
+                    exact[i] = exact[i].union(b);
+                    continue 'merge;
                 }
             }
         }
-        match best {
-            Some((added, i, j)) if added <= 0 || exact.len() > REPAIR_KEPT => {
-                let b = exact.swap_remove(j);
-                exact[i] = exact[i].union(b);
-            }
-            _ => return exact.len() <= REPAIR_KEPT,
-        }
+        return exact.len() <= REPAIR_KEPT;
     }
+}
+
+/// The boxes of a `size` frame outside `exact`, which a repaired frame takes from the frame on
+/// screen (`finish_frame`, `IRect::outside`). None past `REPAIR_COPIES` of them.
+fn kept_copies(exact: &[IRect], size: (u32, u32)) -> Option<Vec<IRect>> {
+    let out = IRect::outside(exact, size.0 as i32, size.1 as i32);
+    (out.len() <= REPAIR_COPIES).then_some(out)
 }
 
 /// The boxes a repair's crops draw: round the exact region's boxes, merged where they meet and,
@@ -2009,11 +2003,18 @@ pub struct Gpu {
     /// Calls in a row a repair held the frame on screen (the GPU behind, or planning out of time):
     /// none since a frame of the current state was shown, since release.
     repair_behind: u8,
-    /// Where the frame being drawn may differ from the one on screen (`cur`), in separate boxes:
-    /// outside them `cur` shows this state, and a frame that drew only inside them (true) or
-    /// isn't exact takes those pixels from it as it's presented (`finish_frame`). Set by
-    /// `repair_edit` for this call; the next present, call or edit forgets it.
+    /// The boxes of the frame being drawn where it can't differ from the one on screen (`cur`),
+    /// which shows this state there: a frame that drew only outside them (true) or isn't exact
+    /// takes them from it as it's presented (`finish_frame`). Set by `repair_edit` for this call;
+    /// the next present, call or edit forgets it.
     pub(crate) keep: Option<(Vec<IRect>, bool)>,
+    /// This gesture keeps to the moving path: a repair couldn't run safely (the frame on screen
+    /// not exact where it would start, or too much changed to keep apart), so quality doesn't
+    /// switch back and forth until release.
+    repair_off: bool,
+    /// The frame this gesture's repairs (or their retained-tiles fallback) last put on screen: a
+    /// repair over an inexact frame continues only from one of its own.
+    repair_cur: Option<usize>,
     /// Tiles a held retained camera already refused because no slot could hold the
     /// drawn tile or its bake hit a limit, so the hold skips them for the tiles
     /// behind them and never retries one. Keyed by the camera, size and generation
@@ -2994,6 +2995,8 @@ impl Gpu {
             repair_gesture: false,
             repair_behind: 0,
             keep: None,
+            repair_off: false,
+            repair_cur: None,
             retained_refused: HashSet::new(),
             retained_refused_at: None,
             retained_halo_refused: HashSet::new(),
@@ -9072,18 +9075,19 @@ impl Gpu {
     /// the phase a whole frame and its tiles use), an apron of the readers' reach (`halo_for`)
     /// on every side. The crops are copied into the next frame and everything outside the exact
     /// region comes from the frame on screen as it's presented (`keep`), so pixels outside the
-    /// changes stay the ones on screen however the crops are grouped. With settled readers when the frame shown is
-    /// exact and the repair fits `REPAIR_FRAME_MS`, and the result is exact. Else the gesture's
-    /// repairs draw readers coarsely, taking in the whole of every reader they reach, and
-    /// nothing is marked exact until the rest pipeline draws it so (an exact whole frame instead,
-    /// `Repair::Whole`, when the frame shown is inexact and that fits). While the GPU is still
-    /// drawing earlier frames, or planning ran out of time, the frame on screen stays and the
-    /// changes wait for the next call (two calls at most for planning). `Repair::Tiles` when a
-    /// limit stops the crop or its readers reach past the largest apron. Either fallback keeps
-    /// the frame on screen outside the exact region grown to whole readers, unless it's exact;
-    /// when the region is too scattered to keep box by box, an exact whole frame. None
-    /// when the camera or size moved or the frame on screen can't be proved current: the moving
-    /// path draws it.
+    /// changes stay the ones on screen however the crops are grouped. With settled readers when
+    /// the frame shown is exact and the repair fits `REPAIR_FRAME_MS`, and the result is exact.
+    /// Else the gesture's repairs draw readers coarsely, taking in the whole of every reader they
+    /// reach, and nothing is marked exact until the rest pipeline draws it so. While the GPU is
+    /// still drawing earlier frames, or planning ran out of time, the frame on screen stays and
+    /// the changes wait for the next call (two calls at most for planning). `Repair::Tiles` when
+    /// a limit stops the crop or its readers reach past the largest apron, keeping the frame on
+    /// screen outside the exact region grown to whole readers. A repair runs only when that is
+    /// simple and safe: from an exact frame on screen, or one this gesture's repairs put there,
+    /// and with the changes kept apart in `REPAIR_KEPT` boxes and `REPAIR_COPIES` copies. Else
+    /// the gesture keeps to the moving path until release (None), so its quality never switches
+    /// back and forth. None also when the camera or size moved or the frame on screen can't be
+    /// proved current: the moving path draws it.
     #[allow(clippy::too_many_arguments)]
     pub fn repair_edit(
         &mut self,
@@ -9095,7 +9099,8 @@ impl Gpu {
         halo_for: impl Fn(Rect) -> Option<i32>,
     ) -> Option<Repair> {
         let (cur, last) = (self.cur?, self.last?);
-        if last.view != view
+        if self.repair_off
+            || last.view != view
             || last.size != size
             || self.retained_camera_view.is_some()
             || self.screen.standin.is_some()
@@ -9103,6 +9108,23 @@ impl Gpu {
             return None;
         }
         let bg_bits = background.map(f32::to_bits);
+        let shown = self.shown.filter(|s| {
+            s.1 == bg_bits
+                && self.reader_halo.is_none()
+                && !self.image_refined
+                && store.provisional_shown().is_none()
+                && self.pending_images.keys().next().is_none()
+        })?;
+        // A repair starts only from an exact frame (no stand-ins, no pending tiles, no coarse
+        // readers) and continues only from its own; and it keeps what changed box by box. Else
+        // the gesture keeps to the moving path.
+        let off = |gpu: &mut Self| {
+            gpu.repair_off = true;
+            None
+        };
+        if !shown.2 && self.repair_cur != Some(cur) || self.tiles.repair().is_none() {
+            return off(self);
+        }
         let (t0, submits0) = (now(), self.submits);
         // On WebGL2 `check` polls, so the GPU's progress is current.
         if let Err(e) = self.check() {
@@ -9113,17 +9135,7 @@ impl Gpu {
             // full blit behind the work being waited for.
             return self.repair_hold();
         }
-        let shown = self.shown.filter(|s| {
-            s.1 == bg_bits
-                && self.reader_halo.is_none()
-                && !self.image_refined
-                && store.provisional_shown().is_none()
-                && self.pending_images.keys().next().is_none()
-        })?;
-        // More changed than the ledger holds box by box: an exact whole frame, nothing kept.
-        let Some(changed) = self.tiles.repair() else {
-            return Some(Repair::Whole);
-        };
+        let changed = self.tiles.repair()?;
         if changed.is_empty() && shown.0 != generation {
             return None;
         }
@@ -9149,6 +9161,7 @@ impl Gpu {
             let result = self.finish_frame(cur, stats, t0, submits0, None);
             if result.is_ok() {
                 self.set_shown(generation, bg_bits, shown.2);
+                self.repair_cur = Some(cur);
             }
             return Some(Repair::Shown(result));
         }
@@ -9197,11 +9210,11 @@ impl Gpu {
         // an apron of the readers' reach; they share one scratch size.
         let mut crops: Vec<(IRect, i32, i32)> = Vec::new();
         let (mut passes, mut generic, mut need, mut cw, mut ch) = (0, false, (0, 0), 0, 0);
-        // A frame drawn some other way: the retained tiles, or an exact whole frame.
-        let mut fallback = None;
+        // Readers past the largest apron: the retained tiles draw the frame.
+        let mut fallback = false;
         'plan: for widen in [false, true] {
             if widen {
-                if !self.repair_soft && fallback.is_none() {
+                if !self.repair_soft && !fallback {
                     break;
                 }
                 // Coarse readers take in the whole footprint of every reader the copy reaches: a
@@ -9210,13 +9223,12 @@ impl Gpu {
                 if !whole_readers(&effects, &mut exact, size, &past) {
                     return self.repair_hold();
                 }
-                if fallback.is_some() {
+                if fallback {
                     break;
                 }
             }
-            // Too many separate boxes to keep apart: an exact whole frame, nothing kept.
-            if !compact(&mut exact, &effects, size) {
-                return Some(Repair::Whole);
+            if !compact(&mut exact) {
+                return off(self);
             }
             crops.clear();
             let mut apron = 0;
@@ -9224,7 +9236,7 @@ impl Gpu {
             for d in crop_groups(&exact) {
                 // Readers reaching past the largest apron: the retained tiles, not a whole walk.
                 let Some(halo) = halo_for(rect(d)) else {
-                    fallback = Some(Repair::Tiles);
+                    fallback = true;
                     continue 'plan;
                 };
                 let (x0, y0) = (snap(d.x0 - halo, grid.0), snap(d.y0 - halo, grid.1));
@@ -9250,32 +9262,28 @@ impl Gpu {
             if self.repair_soft {
                 continue;
             }
-            if !shown.2 {
-                // A crop over an inexact frame can't be exact. A whole frame can, if it fits and
-                // planning left the time.
-                let view_rect = Rect::new(0.0, 0.0, f64::from(size.0), f64::from(size.1));
-                if cost(self, priced(view_rect).0) <= REPAIR_FRAME_MS && !past() {
-                    fallback = Some(Repair::Whole);
-                    continue;
-                }
-                self.repair_soft = true;
-            } else if cost(self, passes) > REPAIR_FRAME_MS {
+            // A crop over an inexact frame (this gesture's own) can't be exact.
+            if !shown.2 || cost(self, passes) > REPAIR_FRAME_MS {
                 self.repair_soft = true;
             }
         }
-        // Outside the exact region the frame on screen shows this state: the fallback's frame
-        // keeps it there unless it's exact.
-        if let Some(f) = fallback {
-            if !compact(&mut exact, &effects, size) {
-                return Some(Repair::Whole);
-            }
-            self.keep = Some((exact, false));
-            return Some(f);
+        // Outside the exact region the frame on screen shows this state: the retained tiles'
+        // frame keeps it there, and the next repair continues from that frame.
+        if fallback {
+            let Some(keep) = compact(&mut exact).then(|| kept_copies(&exact, size)).flatten() else {
+                return off(self);
+            };
+            self.keep = Some((keep, false));
+            self.repair_cur = Some(self.next_frame());
+            return Some(Repair::Tiles);
         }
         // Planning that took a whole repair's time leaves no room to draw.
         if past() {
             return self.repair_hold();
         }
+        let Some(kept) = kept_copies(&exact, size) else {
+            return off(self);
+        };
         let soft = self.repair_soft;
         // A limit stops the crop without drawing anything: the retained tiles' moving path, which
         // keeps the frame on screen outside the exact region grown to whole readers.
@@ -9286,10 +9294,12 @@ impl Gpu {
             }
             let mut whole = exact.clone();
             whole_readers(&effects, &mut whole, size, &|| false);
-            if !compact(&mut whole, &effects, size) {
-                return Some(Repair::Whole);
-            }
-            gpu.keep = Some((whole, false));
+            let Some(keep) = compact(&mut whole).then(|| kept_copies(&whole, size)).flatten() else {
+                gpu.repair_off = true;
+                return None;
+            };
+            gpu.keep = Some((keep, false));
+            gpu.repair_cur = Some(gpu.next_frame());
             Some(Repair::Tiles)
         };
         self.abort_pending_tile();
@@ -9320,7 +9330,7 @@ impl Gpu {
         self.repair_gesture = true;
         self.begin_frame_timestamp();
         // The rest of the frame is the one on screen, copied as it's presented.
-        self.keep = Some((exact.clone(), true));
+        self.keep = Some((kept, true));
         let (mut stats, mut reduced) = (DrawStats::default(), 0);
         for &(d, x0, y0) in &crops {
             let crop = Frame {
@@ -9395,6 +9405,7 @@ impl Gpu {
         let result = self.finish_frame(dst, stats, t0, submits0, None);
         if result.is_ok() {
             self.cur = Some(dst);
+            self.repair_cur = Some(dst);
             self.direct_slices = None;
             self.whole_reader_halo = false;
             self.set_cur_page(true);
@@ -10746,7 +10757,7 @@ impl Gpu {
         }
         self.keep = None;
         if !moving {
-            self.repair_behind = 0;
+            (self.repair_behind, self.repair_off, self.repair_cur) = (0, false, None);
         }
         // A gesture that repaired ends: its coarse choice ends with it, its estimate decays
         // toward the default (or starts over, so a coarse gesture leaves the next one free to
@@ -11063,43 +11074,16 @@ impl Gpu {
         // not exact, takes those pixels from it, so nothing there changes until an exact frame
         // replaces it, whichever way this one was drawn (`repair_edit`). It holds for this frame
         // only: later edits may change what's outside.
-        if let (Some((keep, partial)), Some(cur), Some(last)) = (self.keep.take(), self.cur, self.last)
+        if let (Some((keep, partial)), Some(cur)) = (self.keep.take(), self.cur)
             && cur != frame
             && (partial || !stats.exact)
         {
             let encoder =
                 pending_encoder.get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
             let (src, dst) = (&self.frames[cur].texture, &self.frames[frame].texture);
-            let (w, h) = (last.size.0 as i32, last.size.1 as i32);
-            // Bands between the kept boxes' edges, top down; in each, the spans no box covers.
-            let mut y0 = 0;
-            while y0 < h {
-                let y1 = keep.iter().fold(h, |m, k| {
-                    let m = if k.y0 > y0 { m.min(k.y0) } else { m };
-                    if k.y1 > y0 { m.min(k.y1) } else { m }
-                });
-                let mut x = 0;
-                while x < w {
-                    let next = keep.iter().fold((w, w), |m, k| {
-                        if k.y0 <= y0 && k.y1 >= y1 && k.x1 > x {
-                            m.min((k.x0, k.x1))
-                        } else {
-                            m
-                        }
-                    });
-                    if next.0 > x {
-                        copy_rect(
-                            encoder,
-                            src,
-                            dst,
-                            (x as u32, y0 as u32),
-                            (x as u32, y0 as u32),
-                            ((next.0 - x) as u32, (y1 - y0) as u32),
-                        );
-                    }
-                    x = next.1;
-                }
-                y0 = y1;
+            for k in keep {
+                let at = (k.x0 as u32, k.y0 as u32);
+                copy_rect(encoder, src, dst, at, at, k.size());
             }
         }
         self.check()?;

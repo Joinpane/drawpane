@@ -128,8 +128,8 @@ pub struct Dragging {
 }
 
 /// Records at most on a page whose edits during a gesture are drawn with settled readers
-/// (`Gpu::repair_edit`, or a whole exact frame when a repair can't run): each frame walks them
-/// all. Denser pages keep their retained tiles while moving.
+/// (`Gpu::repair_edit`; when a repair isn't simple and safe, the gesture keeps to the moving
+/// path): each frame walks them all. Denser pages keep their retained tiles while moving.
 #[cfg(feature = "gpu-common")]
 const REPAIR_RECORDS: usize = 512;
 
@@ -1905,29 +1905,21 @@ impl Engine {
         } else {
             None
         };
-        let (exact_whole, refused) = match repair {
+        let refused = match repair {
             Some(crate::gpu::Repair::Shown(result)) => {
                 if result.as_ref().is_ok_and(|stats| stats.presented) {
                     self.drag_frame_presented(view);
                 }
                 return result;
             }
-            Some(crate::gpu::Repair::Whole) => (true, false),
-            Some(crate::gpu::Repair::Tiles) => (false, true),
-            None => (false, false),
-        };
-        // What the repair can't draw is planned and drawn as at rest: settled readers, its
-        // aprons and wide plans, never the moving path's cheaper ones.
-        let options = TiledOptions {
-            moving: options.moving && !exact_whole,
-            ..options
+            Some(crate::gpu::Repair::Tiles) => true,
+            None => false,
         };
         // A crop a limit stopped keeps to the retained tiles: a whole walk would need more still.
-        let simple_reader_drag = exact_whole
-            || !refused
-                && options.moving
-                && drag.as_ref().is_some_and(|d| d.split.is_none())
-                && self.store.nodes.len() <= REPAIR_RECORDS;
+        let simple_reader_drag = !refused
+            && options.moving
+            && drag.as_ref().is_some_and(|d| d.split.is_none())
+            && self.store.nodes.len() <= REPAIR_RECORDS;
         let composite_only = options.budget_ms < 0.0;
         let reuse_moving_halo = options.moving
             && options.budget_ms > 0.0
@@ -2062,7 +2054,7 @@ impl Engine {
                 y1: height as i32,
             },
         };
-        let prefix = if simple_reader_drag && !exact_whole && options.budget_ms > 0.0 {
+        let prefix = if simple_reader_drag && options.budget_ms > 0.0 {
             self.dragging.as_ref().and_then(|d| {
                 let kids = &self.store.nodes.get(&crate::store::ROOT)?.children;
                 // The prefix must end at a root sibling boundary before every edited

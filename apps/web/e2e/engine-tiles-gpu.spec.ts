@@ -1674,7 +1674,9 @@ const GLASS_REACH = 64;
  * and the twin's, whether it held the picture, and its largest channel difference outside the
  * `damage` boxes from the frame the gesture started at; and for every release whether it settled
  * exact (both engines), that difference over its frames, and its difference from the twin's.
- * The drag must start exact unless `inexact` (a scene the rest pipeline can't settle).
+ * The drag must start exact unless `inexact` (a scene the rest pipeline can't settle), or `cold`:
+ * both engines start from one moving frame of the cold page (tiles pending), as a page opened
+ * mid-gesture does.
  */
 async function probeDrag(
   page: Page,
@@ -1686,6 +1688,14 @@ async function probeDrag(
     gestures: { patches: (number[] | number[][])[]; warps?: Record<number, number> }[];
     damage: DeviceBox[];
     inexact?: boolean;
+    cold?: boolean;
+    /**
+     * A box each frame counts the background's white pixels in (`white`): a pending tile shows
+     * it, page content over it never does.
+     */
+    blank?: Box;
+    /** The camera's pan (page units at zoom 1). */
+    pan?: [number, number];
     size?: [number, number];
   },
 ) {
@@ -1701,7 +1711,7 @@ async function probeDrag(
   }
   const expectedBackend = build === "webgl" ? "webgl2" : "webgpu";
   return page.evaluate(
-    async ({ gestures, damage, inexact, expectedBackend, size: [vw, vh] }) => {
+    async ({ gestures, damage, inexact, cold, blank, pan, expectedBackend, size: [vw, vh] }) => {
       const rawNow = performance.now.bind(performance);
       let [warpAt, reads, ahead] = [0, 0, 0];
       Object.defineProperty(Performance.prototype, "now", {
@@ -1741,7 +1751,18 @@ async function probeDrag(
       const draw = async (engine: Engine, moving: boolean, warp = 0) => {
         [warpAt, reads] = [warp, 0];
         const t0 = rawNow();
-        const out = engine.renderGpu?.(vw, vh, 1, 0, 0, 1, bg, moving, moving ? 4 : 8, true);
+        const out = engine.renderGpu?.(
+          vw,
+          vh,
+          1,
+          pan[0],
+          pan[1],
+          1,
+          bg,
+          moving,
+          moving ? 4 : 8,
+          true,
+        );
         const ms = rawNow() - t0;
         warpAt = 0;
         if (!out) throw new Error("no GPU renderer");
@@ -1781,8 +1802,14 @@ async function probeDrag(
       const dragged = await makeEngine("/probe-scene");
       const twin = await makeEngine("/probe-twin");
       try {
-        let [start, twinStart] = [await settle(dragged), await settle(twin)];
-        if (!inexact && (!start.exact || !twinStart.exact))
+        const begin = async (engine: Engine) => {
+          if (!cold) return settle(engine);
+          const stats = await draw(engine, true);
+          return { exact: stats.exact, calls: 1, outside: 0, shown: await pixels(engine) };
+        };
+        let [start, twinStart] = [await begin(dragged), await begin(twin)];
+        if (cold && start.exact) throw new Error("the cold frame came out complete");
+        if (!inexact && !cold && (!start.exact || !twinStart.exact))
           throw new Error("the drag must start exact");
         const out = [];
         for (const gesture of gestures) {
@@ -1798,8 +1825,16 @@ async function probeDrag(
             const stats = await draw(dragged, true, gesture.warps?.[k] ?? 0);
             const shown = await pixels(dragged);
             const twinMs = (await draw(twin, true)).ms;
+            let white = 0;
+            for (let y = blank[1]; y < blank[1] + blank[3]; y++) {
+              for (let x = blank[0]; x < blank[0] + blank[2]; x++) {
+                const i = (y * vw + x) * 4;
+                white += Number(shown[i] === 255 && shown[i + 1] === 255 && shown[i + 2] === 255);
+              }
+            }
             frames.push({
               ...stats,
+              white,
               twinMs,
               held: diff(shown, before) === 0,
               outside: diff(shown, start.shown, true),
@@ -1829,6 +1864,9 @@ async function probeDrag(
       gestures: probe.gestures,
       damage: probe.damage,
       inexact: probe.inexact,
+      cold: probe.cold,
+      blank: probe.blank ?? [0, 0, 0, 0],
+      pan: probe.pan ?? [0, 0],
       expectedBackend,
       size: probe.size ?? [480, 320],
     },
@@ -1854,7 +1892,10 @@ function median(values: number[]): number {
  * moves, three moves in a row at least), and the device boxes every change and every reader it
  * reaches stay in (`damageOf`).
  */
-function randomDragScene(seed: number, mode: "plain" | "row" | "growth" = "plain") {
+function randomDragScene(
+  seed: number,
+  mode: "plain" | "row" | "growth" | "cold" | "overflow" = "plain",
+) {
   const random = seeded(seed);
   const int = (lo: number, hi: number) => lo + Math.floor(random() * (hi - lo + 1));
   const children: WireRecord["ops"] = [{ op: "children" }];
@@ -2025,9 +2066,19 @@ function randomDragScene(seed: number, mode: "plain" | "row" | "growth" = "plain
     if (random() < 0.5) far.push([int(340, 410), int(20, 250), int(50, 64), int(50, 64)]);
     for (const box of far) reader(ROOT, [0, 0], box);
     if (corner) far.push(corner);
-    // More separate edits than the repair once kept apart: a row of nine along the bottom.
+    // More separate edits than the repair once kept apart: a row of nine along the bottom; or
+    // specks there, more than the repair keeps apart: forty (`cold`), seventy (`overflow`).
     const row: Box[] =
-      mode === "row" ? Array.from({ length: 9 }, (_, k) => [20 + 52 * k, 296, 16, 12]) : [];
+      mode === "row"
+        ? Array.from({ length: 9 }, (_, k) => [20 + 52 * k, 296, 16, 12])
+        : mode === "overflow" || mode === "cold"
+          ? Array.from({ length: mode === "cold" ? 40 : 70 }, (_, k) => [
+              16 + 20 * (k % 14),
+              276 + 8 * Math.floor(k / 14),
+              4,
+              4,
+            ])
+          : [];
     const rowRecord = (box: Box, color: [number, number, number, number]) =>
       wireRect(box[0], box[1], box[2], box[3], [solidFill(color)]);
     for (const [k, box] of row.entries()) both(300 + k, ROOT, rowRecord(box, [0.2, 0.3, 0.9, 1]));
@@ -2100,10 +2151,19 @@ function randomDragScene(seed: number, mode: "plain" | "row" | "growth" = "plain
       }
       return [...p.finish()];
     };
+    // With `overflow`, the peers recolor everything on every other move: the way there from
+    // its second move, the way back from its first.
+    const tint = (k: number): [number, number, number, number] =>
+      k % 4 < 2 ? [0.3, 0.8, 0.2, 1] : [0.95, 0.6, 0.1, 1];
     const there = xs
       .slice(1)
       .map((x, k) =>
-        patch(k + 1, x, ys[k + 1] ?? y0, k === peerThere ? [0.3, 0.8, 0.2, 1] : undefined),
+        patch(
+          k + 1,
+          x,
+          ys[k + 1] ?? y0,
+          k === peerThere || (mode === "overflow" && k % 2 === 1) ? tint(k) : undefined,
+        ),
       );
     const back = xs
       .slice(0, -1)
@@ -2113,7 +2173,7 @@ function randomDragScene(seed: number, mode: "plain" | "row" | "growth" = "plain
           k + 9,
           x,
           ys[xs.length - 2 - k] ?? y0,
-          k === peerBack ? [0.95, 0.6, 0.1, 1] : undefined,
+          k === peerBack || (mode === "overflow" && k % 2 === 0) ? tint(k + 1) : undefined,
         ),
       );
     const warps: Record<number, number> = {};
@@ -2121,12 +2181,21 @@ function randomDragScene(seed: number, mode: "plain" | "row" | "growth" = "plain
     for (let k = 0; k < back.length; k++) {
       if (random() < 0.5 || (k >= run && k < run + 3)) warps[k] = int(1, 12);
     }
+    // Where each gesture leaves the repair for the moving path: from the cold frame, at the
+    // peer's edit of the forty specks (more boxes than a repair keeps apart), or at the first
+    // move with seventy specks.
+    const leaves =
+      mode === "cold" ? [0, peerBack] : mode === "overflow" ? [1, 0] : [there.length, back.length];
     return {
       scene: scene.finish(),
       twin: twin.finish(),
-      gestures: [{ patches: there }, { patches: back, warps }],
+      gestures: [
+        { patches: there, leaves: leaves[0] ?? there.length },
+        { patches: back, warps, leaves: leaves[1] ?? back.length },
+      ],
       damage,
       untouched,
+      cold: mode === "cold",
     };
   }
 }
@@ -3270,7 +3339,7 @@ for (const build of ["browser", "webgl"] as const) {
       natural: "offscreen outline masks",
       mixed: "overruns after holds and whole frames",
       reset: "a hold carried past release",
-      apron: "the retained tiles drawing a reader past the largest apron",
+      apron: "a drag from a frame that isn't exact keeps to the moving path",
     } as const;
     for (const kind of ["natural", "mixed", "reset", "apron"] as const) {
       test(`untouched glass never flashes: ${untouchedGlass[kind]}`, async ({ page }) => {
@@ -3281,8 +3350,9 @@ for (const build of ["browser", "webgl"] as const) {
         // survived it), and the first overrun of a gesture after one that only held. Now the
         // frame on screen stays outside the damage whichever way a frame is drawn, the count
         // starts over on every shown frame and at release, and the third call plans in full.
-        // A small backdrop blur reaching past the largest apron sends every move to the tiles
-        // (SwiftShader's software adapter never settles it exact: the drag starts inexact).
+        // A small backdrop blur reaching past the largest apron, which SwiftShader's software
+        // adapter never settles exact: the drag starts from an inexact frame, so no repair runs
+        // and the moving path draws every move as main does (re-check 9).
         test.setTimeout(240_000);
         const wide = (list: ListWriter) =>
           list.set(1000, ROOT, wireRect(200, 40, 40, 40, [blurOp(1500)]));
@@ -3325,14 +3395,16 @@ for (const build of ["browser", "webgl"] as const) {
         });
         const details = JSON.stringify(results);
         for (const { frames, release } of results) {
-          for (const frame of frames) expect(frame.outside, details).toBeLessThanOrEqual(1);
+          if (kind !== "apron")
+            for (const frame of frames) expect(frame.outside, details).toBeLessThanOrEqual(1);
           // Never held three calls in a row.
           const held = frames.map((frame) => (frame.plan === 1 ? "h" : "-")).join("");
           expect(held, details).not.toContain("hhh");
           // Planning is quick: no call holds (drawing those masks is slow on main too, #396).
           if (kind === "natural") for (const frame of frames) expect(frame.plan, details).toBe(2);
-          // Every move went to the tiles, never a repair's crop.
-          if (kind === "apron") for (const frame of frames) expect(frame.plan, details).not.toBe(2);
+          // No repair's crop, no held call.
+          if (kind === "apron")
+            for (const frame of frames) expect([1, 2], details).not.toContain(frame.plan);
           expect(release.outside, details).toBeLessThanOrEqual(1);
           if (kind === "apron") continue;
           expect(release.exact, details).toBe(true);
@@ -3599,12 +3671,252 @@ for (const build of ["browser", "webgl"] as const) {
       expect(result?.release.error, details).toBeLessThanOrEqual(2);
     });
 
+    // Re-check 9's pages: paper and 40 stripes over `size`, a dark bar (id 2) dragged right by
+    // three a move, and peers' boxes (ids from 1000) recoloured by patches of their own.
+    const ink: Color = [0.09, 0.11, 0.2, 1];
+    const snow: Color = [0.94, 0.95, 0.98, 1];
+    const tints: [Color, Color] = [
+      [0.19, 0.5, 0.93, 1],
+      [0.93, 0.28, 0.23, 1],
+    ];
+    const card = ([x, y, w, h]: Box, frost = 3) =>
+      wireRect(x, y, w, h, [
+        {
+          op: "glass",
+          paths: [0],
+          evenOdd: false,
+          kind: GLASS_KIND.box,
+          inradius: 18,
+          angle: -45,
+          intensity: 40,
+          refraction: 45,
+          depth: 8,
+          dispersion: 10,
+          frost,
+          splay: 0,
+          boxRadii: [0, 0, 0, 0],
+          boxSmoothing: [0, 0, 0, 0],
+        },
+      ]);
+    const peersPage = (size: [number, number], build: (list: ListWriter) => Box[]) => {
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      list.set(1, ROOT, filled([0, 0, size[0], size[1]], snow));
+      for (let i = 0; i < 40; i++)
+        list.set(10 + i, ROOT, filled([i * 24, 0, 10, size[1]], tints[i % 2 ? 0 : 1]));
+      list.set(2, ROOT, filled([67, 55, 17, 62], ink));
+      const boxes = build(list);
+      for (const [i, box] of boxes.entries()) list.set(1000 + i, ROOT, filled(box, tints[0]));
+      return { scene: [...list.finish()], boxes };
+    };
+    // Each move: the bar's patch, then (where `recolour` says) one recolouring every box.
+    const peerMoves = (boxes: Box[], count: number, recolour: (i: number) => Color | undefined) => {
+      let revision = 1;
+      return Array.from({ length: count }, (_, i) => {
+        const move = new ListWriter(revision, ++revision);
+        move.transform(2, [1, 0, 0, 1, 70 + i * 3, 55]);
+        const peers = new ListWriter(revision, ++revision);
+        const color = recolour(i);
+        if (color)
+          for (const [n, box] of boxes.entries()) peers.set(1000 + n, ROOT, filled(box, color));
+        return [[...move.finish()], [...peers.finish()]];
+      });
+    };
+    // A dashboard of 36 glass cards over labels, a stack of backdrop blurs by the bar (repairs
+    // there are coarse), and 65 peers' boxes along the bottom.
+    const dashboard = () =>
+      peersPage([961, 641], (list) => {
+        for (let n = 0; n < 36; n++) {
+          const [x, y] = [(n % 6) * 151 + 23, Math.floor(n / 6) * 84 + 22];
+          for (let i = 0; i < 4; i++)
+            list.set(500 + n * 4 + i, ROOT, filled([x + 13, y + 9 + i * 13, 70 - i * 9, 4], ink));
+          list.set(100 + n, ROOT, card([x, y, 123, 72], n % 2 ? 3 : 0));
+        }
+        list.set(
+          950,
+          ROOT,
+          wireRect(
+            75,
+            55,
+            25,
+            22,
+            Array.from({ length: 25 }, () => blurOp(4)),
+          ),
+        );
+        return Array.from(
+          { length: 65 },
+          (_, i): Box => [14 + (i % 13) * 72, 513 + Math.floor(i / 13) * 23, 10, 8],
+        );
+      });
+
+    test("a drag from a cold frame with pending tiles keeps to the moving path", async ({
+      page,
+    }) => {
+      // The review of #394 (re-check 9, P2): a coarse repair ran over a cold frame still missing
+      // two tiles (white), and with 33 peers' edits the old merge past 32 boxes joined the two
+      // beside an untouched dark panel, so the crop pasted a strip of the page, panel and all,
+      // into the white stand-in (up to 232/255). A repair starts only from an exact frame now:
+      // this gesture keeps to the moving path, as main, which shows the page whole or not yet.
+      test.setTimeout(240_000);
+      const { scene, boxes } = peersPage([721, 481], (list) => {
+        list.set(100, ROOT, card([60, 46, 75, 59]));
+        list.set(
+          102,
+          ROOT,
+          wireRect(
+            74,
+            57,
+            17,
+            26,
+            Array.from({ length: 26 }, () => blurOp(4)),
+          ),
+        );
+        list.set(300, ROOT, filled([87, 135, 20, 29], ink));
+        return [
+          [74, 139, 11, 20],
+          [108, 139, 11, 20],
+          ...Array.from(
+            { length: 31 },
+            (_, i): Box => [13 + ((i + 2) % 11) * 60, 230 + Math.floor((i + 2) / 11) * 60, 9, 4],
+          ),
+        ];
+      });
+      const [result] = await probeDrag(page, build, {
+        scene,
+        twin: scene,
+        gestures: [{ patches: peerMoves(boxes, 3, (i) => tints[1 - (i % 2)]) }],
+        damage: [[0, 0, 721, 481]],
+        size: [721, 481],
+        cold: true,
+        // The panel, the two edits beside it and the stripes round them: all white while their
+        // tile is pending, none once drawn, never a strip of the page in the white.
+        blank: [60, 120, 70, 60],
+        pan: [-0.375, 0.25],
+      });
+      const details = JSON.stringify(result);
+      expect(result?.frames.length, details).toBe(3);
+      for (const frame of result?.frames ?? [])
+        expect([0, 70 * 60], details).toContain(frame.white);
+      expect(result?.release.exact, details).toBe(true);
+    });
+
+    test("peers' edits past what a repair keeps apart never switch glass quality mid-drag", async ({
+      page,
+    }) => {
+      // The review of #394 (re-check 9, P2): 65 peers' edits on every other move sent those
+      // frames to an exact whole frame and the others to a coarse repair, so a still part of
+      // the first card flipped up to 87/255 on every move. Past what a repair keeps apart the
+      // gesture keeps to the moving path until release, as main does.
+      test.setTimeout(240_000);
+      const { scene, boxes } = dashboard();
+      const still: Box = [109, 29, 28, 18];
+      const [result] = await probeDrag(page, build, {
+        scene,
+        twin: scene,
+        gestures: [
+          { patches: peerMoves(boxes, 7, (i) => (i % 2 ? tints[1 - ((i >> 1) % 2)] : undefined)) },
+        ],
+        damage: allBut([961, 641], [still]),
+        size: [961, 641],
+      });
+      const details = JSON.stringify(result);
+      const frames = result?.frames ?? [];
+      expect(frames.length, details).toBe(7);
+      // The bar moves on every call.
+      for (const frame of frames) expect(frame.held, details).toBe(false);
+      // Once coarse, the card's still part never goes back, and no later frame is exact.
+      const coarse = frames.findIndex((frame) => !frame.exact);
+      expect(coarse, details).toBeGreaterThanOrEqual(0);
+      for (const frame of frames.slice(coarse)) expect(frame.exact, details).toBe(false);
+      const changed = frames.findIndex((frame) => frame.outside > 1);
+      if (changed >= 0)
+        for (const frame of frames.slice(changed))
+          expect(frame.outside, details).toBeGreaterThan(1);
+      expect(result?.release.exact, details).toBe(true);
+      expect(result?.release.error, details).toBeLessThanOrEqual(2);
+    });
+
+    test("peers' edits past what a repair keeps apart keep main's cadence", async ({ page }) => {
+      // The review of #394 (re-check 9, P2): with 65 peers' edits on every animation frame each
+      // call drew an exact whole frame, and unfenced the drag held for 14 of 20 callbacks
+      // (222-229 ms) while main updated on every one. The moving path draws them now.
+      test.setTimeout(240_000);
+      const { scene, boxes } = dashboard();
+      const moves = peerMoves(boxes, 20, (i) => tints[i % 2 ? 0 : 1]);
+      await openEngine(page, build);
+      const body = Buffer.from(Uint8Array.from(scene));
+      await page.route(`${origin}/probe-scene`, (route) =>
+        route.fulfill({ body, contentType: "application/octet-stream" }),
+      );
+      const expectedBackend = build === "webgl" ? "webgl2" : "webgpu";
+      const result = await page.evaluate(
+        async ({ moves, expectedBackend }) => {
+          const name = "/engine.js";
+          const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
+          await glue.default({ module_or_path: "/engine_bg.wasm" });
+          const requireOk = (out: { ok: boolean; message: string; free(): void }) => {
+            const { ok, message } = out;
+            out.free();
+            if (!ok) throw new Error(message);
+          };
+          const engine = new glue.Engine(0, 0);
+          const device = await glue.createGpu(null, 0);
+          try {
+            if (device.backend !== expectedBackend) throw new Error(`got ${device.backend}`);
+            if (!engine.attachGpu || !engine.renderGpu) throw new Error("no GPU entry points");
+            requireOk(engine.attachGpu(device));
+          } finally {
+            device.free();
+          }
+          const list = new Uint8Array(await (await fetch("/probe-scene")).arrayBuffer());
+          requireOk(engine.apply(list));
+          const bg = new Float32Array([1, 1, 1, 1]);
+          const draw = (moving: boolean) => {
+            const out = engine.renderGpu?.(961, 641, 1, 0, 0, 1, bg, moving, moving ? 4 : 8, true);
+            if (!out) throw new Error("no GPU renderer");
+            const row = { plan: out.plan, exact: out.exact, submits: out.submits };
+            requireOk(out);
+            return row;
+          };
+          const settle = async () => {
+            let stats = draw(false);
+            for (let i = 0; i < 60 && !stats.exact; i++) {
+              await engine.gpuFinished?.();
+              await new Promise(requestAnimationFrame);
+              stats = draw(false);
+            }
+            await engine.gpuFinished?.();
+            return stats.exact;
+          };
+          try {
+            if (!(await settle())) throw new Error("the drag must start exact");
+            const rows = [];
+            for (const patches of moves) {
+              await new Promise(requestAnimationFrame);
+              for (const patch of patches) requireOk(engine.apply(new Uint8Array(patch)));
+              rows.push(draw(true));
+            }
+            return { rows, release: await settle() };
+          } finally {
+            engine.free();
+          }
+        },
+        { moves, expectedBackend },
+      );
+      const details = JSON.stringify(result);
+      const updates = result.rows.filter((row) => row.submits > 0 && row.plan !== 1).length;
+      expect(updates, details).toBeGreaterThanOrEqual(18);
+      expect(result.release, details).toBe(true);
+    });
+
     for (const [seed, mode] of [
       [1, "plain"],
       [2, "plain"],
       [3, "plain"],
       [4, "row"],
       [5, "growth"],
+      [6, "cold"],
+      [7, "overflow"],
     ] as const) {
       test(`generated drags keep untouched pixels, time and release (seed ${seed}, ${mode})`, async ({
         page,
@@ -3615,17 +3927,31 @@ for (const build of ["browser", "webgl"] as const) {
         // and back with them, at random reads of random moves. Every frame keeps what's outside
         // the damage; render calls take about what they take without the hidden layers; each
         // release settles exact. Re-checks 7 and 8 added a peer's edits (`row`: more than the
-        // repair once kept apart) and readers that grow to meet round glass (`growth`).
+        // repair once kept apart) and readers that grow to meet round glass (`growth`). Re-check 9
+        // added a drag from a cold frame (`cold`) and peers changing more than the repair keeps
+        // apart on every other move (`overflow`): those gestures keep to the moving path, as
+        // main does, from where they leave the repair (so pixels outside the damage are checked
+        // only before), and readers never switch quality back and forth.
         test.setTimeout(300_000);
-        const { scene, twin, gestures, damage, untouched } = randomDragScene(seed, mode);
-        const results = await probeDrag(page, build, { scene, twin, gestures, damage });
+        const { scene, twin, gestures, damage, untouched, cold } = randomDragScene(seed, mode);
+        const results = await probeDrag(page, build, { scene, twin, gestures, damage, cold });
         const details = JSON.stringify({ seed, damage, untouched, results });
-        for (const { frames, release } of results) {
-          for (const frame of frames) expect(frame.outside, details).toBeLessThanOrEqual(1);
+        for (const [g, { frames, release }] of results.entries()) {
+          const leaves = gestures[g]?.leaves ?? frames.length;
+          for (const frame of frames.slice(0, leaves))
+            expect(frame.outside, details).toBeLessThanOrEqual(1);
           const held = frames.map((frame) => (frame.plan === 1 ? "h" : "-")).join("");
           expect(held, details).not.toContain("hhh");
+          // Once a frame of the gesture draws readers coarsely, none after it is exact.
+          const drawn = frames.filter((frame) => frame.plan !== 1);
+          const coarse = drawn.findIndex((frame) => !frame.exact);
+          if (coarse >= 0)
+            expect(
+              drawn.slice(coarse).filter((frame) => frame.exact),
+              details,
+            ).toEqual([]);
           expect(release.exact, details).toBe(true);
-          expect(release.outside, details).toBeLessThanOrEqual(1);
+          if (!(cold && g === 0)) expect(release.outside, details).toBeLessThanOrEqual(1);
           expect(release.error, details).toBeLessThanOrEqual(2);
         }
         const there = results[0]?.frames ?? [];
