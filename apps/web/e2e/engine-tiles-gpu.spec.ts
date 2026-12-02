@@ -1222,11 +1222,12 @@ async function replayEdits(
   patches: number[][],
   view: ReplayView,
   image?: { id: number; width: number; height: number },
+  far: [x: number, y: number, w: number, h: number] = [0, 0, 0, 0],
 ) {
   await openEngine(page, build);
   const expectedBackend = build === "webgl" ? "webgl2" : "webgpu";
   return page.evaluate(
-    async ({ list, patches, expectedBackend, view, image }) => {
+    async ({ list, patches, expectedBackend, view, image, far }) => {
       const { dpr } = view;
       const name = "/engine.js";
       const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
@@ -1300,6 +1301,19 @@ async function replayEdits(
         if (!(out instanceof Uint8Array)) throw new Error(out?.message ?? "no GPU readback");
         return out;
       };
+      const width = cssW * dpr;
+      // The largest channel difference in `far` (device pixels), away from what changes.
+      const farDiff = (a: Uint8Array, b: Uint8Array) => {
+        let max = 0;
+        for (let y = far[1]; y < far[1] + far[3]; y++) {
+          for (let x = far[0]; x < far[0] + far[2]; x++) {
+            const i = (y * width + x) * 4;
+            for (let c = 0; c < 3; c++)
+              max = Math.max(max, Math.abs((a[i + c] ?? 0) - (b[i + c] ?? 0)));
+          }
+        }
+        return max;
+      };
       const diff = (a: Uint8Array, b: Uint8Array) => {
         let max = 0;
         for (let i = 0; i < a.length; i += 4) {
@@ -1328,10 +1342,12 @@ async function replayEdits(
           const before = moved;
           moved = await pixels(dragged);
           await draw(replay, false, 0);
+          const exact = await pixels(replay);
           // `held`: the picture on screen stayed byte for byte.
           frames.push({
             ...stats,
-            error: diff(moved, await pixels(replay)),
+            error: diff(moved, exact),
+            farError: farDiff(moved, exact),
             held: diff(moved, before) === 0,
           });
         }
@@ -1349,7 +1365,7 @@ async function replayEdits(
         replay.free();
       }
     },
-    { list, patches, expectedBackend, view, image },
+    { list, patches, expectedBackend, view, image, far },
   );
 }
 
@@ -2075,76 +2091,141 @@ for (const build of ["browser", "webgl"] as const) {
       expect(release.error, details).toBeLessThanOrEqual(2);
     });
 
-    test("a repair too costly for a frame keeps the last exact picture until the drag rests", async ({
-      page,
-    }) => {
-      // Ninety blur readers between two edited corners: replaying them all would block the main
-      // thread, so the picture on screen stays (nothing submitted, never cheaper glass), and the
-      // rest pipeline draws the new state exactly once the gesture rests (review of #394, P2).
-      const list = new ListWriter(0xffffffff, 1);
-      list.reset();
-      const rect = (
-        x: number,
-        y: number,
-        w: number,
-        h: number,
-        ops: WireRecord["ops"],
-      ): WireRecord => ({
-        flags: 0,
-        transform: [1, 0, 0, 1, x, y],
-        opacity: 1,
-        width: w,
-        height: h,
-        coarseBelow: 0,
-        reach: 0,
-        unsupported: 0,
-        paths: [{ kind: "rect", w, h, radii: [4, 4, 4, 4], smoothing: 0 }],
-        ops,
-        coarse: [],
-      });
-      const fill = (color: [number, number, number, number]): WireRecord["ops"] => [
-        { op: "fill", path: 0, evenOdd: false, paint: { kind: "solid", color } },
-      ];
-      let id = 1;
-      list.set(id++, ROOT, rect(0, 0, 480, 320, fill([0.95, 0.9, 0.85, 1])));
-      for (let i = 0; i < 24; i++)
-        list.set(id++, ROOT, rect(i * 20, 0, 8, 320, fill([0.2, 0.4, 0.9, 1])));
-      const corner = (x: number, y: number) => rect(x, y, 24, 24, fill([0.9, 0.1, 0.2, 1]));
-      list.set(200, ROOT, corner(4, 4));
-      list.set(201, ROOT, corner(450, 290));
-      for (let row = 0; row < 9; row++) {
-        for (let col = 0; col < 10; col++) {
-          list.set(
-            300 + row * 10 + col,
-            ROOT,
-            rect(8 + col * 47, 8 + row * 34, 34, 22, [
-              { op: "backgroundBlur", paths: [0], evenOdd: false, radius: 6 },
-              ...fill([1, 1, 1, 0.3]),
-            ]),
-          );
-        }
-      }
-      const patches = [1, 2].map((k) => {
-        const patch = new ListWriter(k, k + 1);
-        patch.transform(200, [1, 0, 0, 1, 4 + 6 * k, 4]);
-        patch.transform(201, [1, 0, 0, 1, 450 - 6 * k, 290]);
-        return [...patch.finish()];
-      });
-      const view: ReplayView = { size: [480, 320], zoom: 1, x: 0, y: 0, dpr: 1 };
-      const { frames, release } = await replayEdits(page, build, [...list.finish()], patches, view);
-      const details = JSON.stringify({ frames, release });
-      for (const frame of frames) {
-        expect(frame, details).toMatchObject({
-          exact: false,
-          coarse: 0,
-          pending: 0,
-          submits: 0,
-          held: true,
+    const overReaders = {
+      dense: "readers too costly to repair exactly",
+      hidden: "hidden readers",
+      clipped: "readers clipped away",
+    } as const;
+    for (const kind of ["dense", "hidden", "clipped"] as const) {
+      test(`a drag over ${overReaders[kind]} moves on every input`, async ({ page }) => {
+        // The review of #394 (P1): a costly repair must not freeze the dragged object until
+        // release. Past the bound the gesture's repairs draw readers coarsely: the object moves
+        // on every input, nothing is marked exact unless it is, what's far from the drag stays
+        // exact, and release settles exact. Readers inside a hidden group, or wholly outside
+        // their frame's clip, cost nothing.
+        test.setTimeout(240_000);
+        const list = new ListWriter(0xffffffff, 1);
+        list.reset();
+        const rect = (
+          x: number,
+          y: number,
+          w: number,
+          h: number,
+          ops: WireRecord["ops"],
+          flags = 0,
+          radius = 0,
+        ): WireRecord => ({
+          flags,
+          transform: [1, 0, 0, 1, x, y],
+          opacity: 1,
+          width: w,
+          height: h,
+          coarseBelow: 0,
+          reach: 0,
+          unsupported: 0,
+          paths: [{ kind: "rect", w, h, radii: [radius, radius, radius, radius], smoothing: 0 }],
+          ops,
+          coarse: [],
         });
-      }
-      expect(release.exact, details).toBe(true);
-      expect(release.error, details).toBeLessThanOrEqual(2);
-    });
+        const fill = (color: [number, number, number, number]): WireRecord["ops"][number] => ({
+          op: "fill",
+          path: 0,
+          evenOdd: false,
+          paint: { kind: "solid", color },
+        });
+        const glass = glassCardPage().card.ops.find((op) => op.op === "glass");
+        if (!glass) throw new Error("the card has no glass");
+        const smallGlass = (x: number, y: number, w: number, h: number) =>
+          rect(
+            x,
+            y,
+            w,
+            h,
+            [fill([1, 1, 1, 0.23]), { ...glass, refraction: 81, intensity: 71, depth: 4 }],
+            0,
+            14,
+          );
+        const blur = { op: "backgroundBlur", paths: [0], evenOdd: false, radius: 6 } as const;
+        list.set(1, ROOT, rect(0, 0, 480, 320, [fill([0.96, 0.92, 0.89, 1])]));
+        for (let i = 0; i < 12; i++)
+          list.set(10 + i, ROOT, rect(31 * i, 0, 8, 320, [fill([0.08, 0.31, 0.77, 0.8])]));
+        list.set(2, ROOT, rect(14, 70, 21, 48, [fill([0.94, 0.19, 0.2, 1])]));
+        if (kind === "dense") {
+          for (let i = 0; i < 36; i++) {
+            list.set(
+              100 + i,
+              ROOT,
+              rect(142 + (i % 6) * 16, 54 + Math.floor(i / 6) * 12, 23, 19, [
+                blur,
+                fill([1, 1, 1, 0.05]),
+              ]),
+            );
+          }
+          list.set(140, ROOT, smallGlass(151, 62, 68, 61));
+          list.set(141, ROOT, smallGlass(221, 56, 65, 62));
+        } else {
+          list.set(140, ROOT, smallGlass(103, 58, 87, 72));
+          // Both put the readers' own extents over the drag: hidden, or under a clip far away.
+          const [x, y] = kind === "hidden" ? [70, 35] : [400, 20];
+          list.set(
+            99,
+            ROOT,
+            kind === "hidden"
+              ? rect(x, y, 200, 160, [{ op: "children" }], FLAG.hidden)
+              : rect(x, y, 60, 40, [
+                  { op: "clip", path: 0, evenOdd: false },
+                  { op: "children" },
+                  { op: "unclip" },
+                ]),
+          );
+          for (let i = 0; i < 36; i++) {
+            list.set(
+              100 + i,
+              99,
+              rect(94 - x + (i % 6) * 9, 65 - y + Math.floor(i / 6) * 5, 36, 24, [blur]),
+            );
+          }
+        }
+        const positions =
+          kind === "dense"
+            ? [
+                25,
+                33,
+                148,
+                ...Array.from({ length: 12 }, (_, i) => (i < 8 ? 149 + 5 * i : 85 - 6 * (i - 8))),
+              ]
+            : Array.from({ length: 12 }, (_, i) => 84 + 5 * i);
+        const patches = positions.map((x, k) => {
+          const patch = new ListWriter(k + 1, k + 2);
+          patch.transform(2, [1, 0, 0, 1, x, 70]);
+          return [...patch.finish()];
+        });
+        const view: ReplayView = { size: [480, 320], zoom: 1, x: 0, y: 0, dpr: 1 };
+        // Stripes far below and right of the drag and its readers.
+        const far: [number, number, number, number] = [300, 200, 45, 100];
+        const { frames, release } = await replayEdits(
+          page,
+          build,
+          [...list.finish()],
+          patches,
+          view,
+          undefined,
+          far,
+        );
+        const details = JSON.stringify({ frames, release });
+        for (const frame of frames) {
+          expect(frame.held, details).toBe(false);
+          expect(frame.farError, details).toBe(0);
+          if (frame.exact) expect(frame.error, details).toBeLessThanOrEqual(2);
+        }
+        if (kind !== "dense") {
+          for (const frame of frames)
+            expect(frame, details).toMatchObject({ exact: true, plan: 2 });
+        }
+        expect(release.exact, details).toBe(true);
+        expect(release.error, details).toBeLessThanOrEqual(2);
+      });
+    }
 
     for (const [what, nested] of [
       ["a glass card inside a frame", "frame"],

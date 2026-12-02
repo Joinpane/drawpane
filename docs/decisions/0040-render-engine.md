@@ -273,7 +273,7 @@ The rules both backends follow. Without them, two implementations could agree on
 
 ### Backdrop sampling at the viewport edge
 
-GPU editor tiles already draw page paint beyond the viewport to supply reader halos. A whole GPU editor view draws the reachable off-viewport area into full-resolution scratch and copies the viewport back. The draw uses the frame texture directly when no padding is needed. The stationary motion prefix uses the padded view and size when it is cached. If padded scratch cannot fit, the previous clamped whole-frame draw remains available. GPU crop renders, export lists with context and CPU frames use their crop edge.
+GPU editor tiles already draw page paint beyond the viewport to supply reader halos. A whole GPU editor view draws the reachable off-viewport area into full-resolution scratch and copies the viewport back. The draw uses the frame texture directly when no padding is needed. If padded scratch cannot fit, the previous clamped whole-frame draw remains available. GPU crop renders, export lists with context and CPU frames use their crop edge.
 
 On the T4 WebGL2 edge fixture, the tiled blur sampled [106, 36, 159, 255] at the viewport edge. Before padding, the whole view sampled [0, 26, 255, 255]. Padding makes the two samples match.
 

@@ -556,11 +556,6 @@ impl Engine {
                 g.tiles.note_repair(&repair);
                 g.image_refined |= !soft.is_empty();
             }
-            if full
-                || drag_parts && at.is_none_or(|select| g.last().is_some_and(|last| select(last.view.as_coeffs()[0])))
-            {
-                g.forget_motion_prefix();
-            }
         }
     }
 
@@ -2058,25 +2053,6 @@ impl Engine {
                 y1: height as i32,
             },
         };
-        let prefix = if simple_reader_drag && !exact_whole && options.budget_ms > 0.0 {
-            self.dragging.as_ref().and_then(|d| {
-                let kids = &self.store.nodes.get(&crate::store::ROOT)?.children;
-                // The prefix must end at a root sibling boundary before every edited
-                // record and before any effect can require a live backdrop plane.
-                if self.store.has_context() || kids.iter().any(|id| self.store.nodes[id].record.is_mask()) {
-                    return None;
-                }
-                if !d.ids.iter().all(|id| kids.contains(id)) {
-                    return None;
-                }
-                let cut = kids
-                    .iter()
-                    .position(|id| d.ids.contains(id) || self.store.subtree_has_pass(*id))?;
-                (cut != 0).then_some((d.serial, cut))
-            })
-        } else {
-            None
-        };
         let gpu = self
             .gpu
             .as_mut()
@@ -2093,28 +2069,15 @@ impl Engine {
             && (halo_opt != Some(0) || wide_plan.is_some())
             && (options.budget_ms == 0.0 || simple_reader_drag);
         let whole_stats = if whole {
-            let mut result = gpu.render_whole(
+            let result = gpu.render_whole(
                 &self.store,
                 &frame,
                 background,
                 self.generation,
                 options.moving,
-                prefix,
                 halo_plan.as_ref(),
                 wide_plan.as_ref(),
             );
-            if prefix.is_some() && result.as_ref().is_err_and(|e| e.code == ErrorCode::Limit) {
-                result = gpu.render_whole(
-                    &self.store,
-                    &frame,
-                    background,
-                    self.generation,
-                    options.moving,
-                    None,
-                    halo_plan.as_ref(),
-                    wide_plan.as_ref(),
-                );
-            }
             match result {
                 Ok(stats) => Some(stats),
                 Err(e) if e.code == ErrorCode::Limit && halo_opt.is_some() => None,
@@ -2277,7 +2240,6 @@ impl Engine {
                 background,
                 self.generation,
                 options.moving,
-                None,
                 plan.as_ref(),
                 None,
             )

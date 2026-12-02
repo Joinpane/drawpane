@@ -2075,27 +2075,70 @@ impl Store {
 
     /// Whether any visible backdrop reader may paint inside `rect` (in device pixels under `view`).
     pub fn has_reader_in_rect(&self, view: Affine, rect: Rect) -> bool {
-        self.readers_in_rect(view, rect, 1) > 0
-    }
-
-    /// How many shown readers paint into `rect` (device pixels under `view`), counting at most
-    /// `limit`: what a draw of that rectangle replays.
-    pub fn readers_in_rect(&self, view: Affine, rect: Rect, limit: usize) -> usize {
         if self.readers.is_empty() {
-            return 0;
+            return false;
         }
         let cache = self.reader_cache();
         let Some(all) = cache.readers_world_bbox else {
-            return 0;
+            return false;
         };
-        let hits = |b: Rect| {
-            let d = view.transform_rect_bbox(b);
-            d.x0 <= rect.x1 && rect.x0 <= d.x1 && d.y0 <= rect.y1 && rect.y0 <= d.y1
-        };
-        if !hits(all) {
-            return 0;
+        let all_dev = view.transform_rect_bbox(all);
+        if !(all_dev.x0 <= rect.x1 && rect.x0 <= all_dev.x1 && all_dev.y0 <= rect.y1 && rect.y0 <= all_dev.y1) {
+            return false;
         }
-        cache.reader_extents.iter().filter(|b| hits(**b)).take(limit).count()
+        for &wb in &cache.reader_extents {
+            let db = view.transform_rect_bbox(wb);
+            if db.x0 <= rect.x1 && rect.x0 <= db.x1 && db.y0 <= rect.y1 && rect.y0 <= db.y1 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// What drawing `rect` (device pixels under `view`) replays, for a repair's cost: the GPU
+    /// passes of the effects drawn there (backdrop readers, shadows, post effects; nothing hidden
+    /// or clipped away by an ancestor), and the union of where the backdrop readers among them
+    /// paint.
+    pub fn effects_in(&self, view: Affine, rect: Rect) -> (u32, Option<Rect>) {
+        let mut passes = 0;
+        let mut readers: Option<Rect> = None;
+        for (&id, node) in &self.nodes {
+            let r = &node.record;
+            let n = r
+                .ops
+                .iter()
+                .map(|op| match op {
+                    Op::Glass(_) => 13,
+                    Op::BackgroundBlur(_) | Op::ProgressiveBlur(_) => 5,
+                    Op::Read { .. } | Op::DropShadow { .. } | Op::InnerShadow { .. } => 2,
+                    _ => 0,
+                })
+                .sum::<u32>()
+                + 4 * r.post_effects.len() as u32;
+            if n == 0 || !self.drawn(id) {
+                continue;
+            }
+            let Some(mut e) = self.world_extent(id) else {
+                continue;
+            };
+            let mut at = node.parent;
+            while let Some(p) = self.nodes.get(&at).filter(|_| at != ROOT) {
+                if let Some(clip) = self.children_clip(&p.record) {
+                    e = e.intersect(self.world(at).transform_rect_bbox(clip));
+                }
+                at = p.parent;
+            }
+            // `intersect` leaves an empty rectangle where an ancestor clips it all away.
+            let d = view.transform_rect_bbox(e);
+            if !(e.width() > 0.0 && e.height() > 0.0) || !overlaps(d, rect) {
+                continue;
+            }
+            passes += n;
+            if r.reads().is_some() {
+                readers = Some(readers.map_or(d, |u| u.union(d)));
+            }
+        }
+        (passes, readers)
     }
 
     /// Where the touched records paint now, added to where they painted before.
