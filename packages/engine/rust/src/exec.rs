@@ -234,6 +234,19 @@ impl IRect {
     pub fn is_empty(&self) -> bool {
         self.x1 <= self.x0 || self.y1 <= self.y0
     }
+    /// The box round both.
+    pub fn union(self, o: Self) -> Self {
+        Self {
+            x0: self.x0.min(o.x0),
+            y0: self.y0.min(o.y0),
+            x1: self.x1.max(o.x1),
+            y1: self.y1.max(o.y1),
+        }
+    }
+    /// Whether the two share a point (edges count).
+    pub fn meets(self, o: Self) -> bool {
+        self.x0 <= o.x1 && o.x0 <= self.x1 && self.y0 <= o.y1 && o.y0 <= self.y1
+    }
     pub fn intersect(self, o: Self) -> Self {
         Self {
             x0: self.x0.max(o.x0),

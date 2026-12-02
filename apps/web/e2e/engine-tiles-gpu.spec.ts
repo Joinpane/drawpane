@@ -1575,37 +1575,58 @@ function stripes(set: (id: number, record: WireRecord) => void) {
 }
 
 /**
- * Where a drag sweeping `sweep` may change pixels in a 480 x 320 view at zoom 1, as one device
- * box: the sweep and, until none is left, every reader within its reach of the box (taken in
- * whole, as coarse readers are). Generous: readers' boxes unclipped, reach to spare, a margin
- * past anti-aliasing. A repair's damage, any call's, stays inside it.
+ * Where edits that change `changes` (page boxes; a drag's sweep is one) may change pixels in a
+ * 480 x 320 view at zoom 1, as device boxes: each change and, until none is left, every reader
+ * within its reach of a box (taken in whole, as coarse readers are), boxes that come to overlap
+ * merged. Generous: readers' boxes unclipped, reach to spare, a margin past anti-aliasing. A
+ * repair's damage, any call's, stays inside them.
  */
-function damageOf(sweep: Box, readers: { box: Box; reach: number }[]): DeviceBox {
+function damageOf(changes: Box[], readers: { box: Box; reach: number }[]): DeviceBox[] {
   const m = 6;
-  let d: DeviceBox = [sweep[0] - m, sweep[1] - m, sweep[0] + sweep[2] + m, sweep[1] + sweep[3] + m];
+  const boxes: DeviceBox[] = changes.map(([x, y, w, h]) => [x - m, y - m, x + w + m, y + h + m]);
+  const meet = (a: DeviceBox, b: DeviceBox, k = 0) =>
+    a[0] - k < b[2] && b[0] < a[2] + k && a[1] - k < b[3] && b[1] < a[3] + k;
+  const union = (a: DeviceBox, b: DeviceBox): DeviceBox => [
+    Math.min(a[0], b[0]),
+    Math.min(a[1], b[1]),
+    Math.max(a[2], b[2]),
+    Math.max(a[3], b[3]),
+  ];
   for (let grown = true; grown; ) {
     grown = false;
-    for (const {
-      box: [x, y, w, h],
-      reach,
-    } of readers) {
-      const k = reach + m;
-      if (x - k >= d[2] || d[0] >= x + w + k || y - k >= d[3] || d[1] >= y + h + k) continue;
-      const next: DeviceBox = [
-        Math.min(d[0], x - m),
-        Math.min(d[1], y - m),
-        Math.max(d[2], x + w + m),
-        Math.max(d[3], y + h + m),
-      ];
-      if (next.some((v, i) => v !== d[i])) [d, grown] = [next, true];
+    for (let i = 0; i < boxes.length; i++) {
+      for (const {
+        box: [x, y, w, h],
+        reach,
+      } of readers) {
+        const d = boxes[i] as DeviceBox;
+        const r: DeviceBox = [x - m, y - m, x + w + m, y + h + m];
+        if (!meet(r, d, reach)) continue;
+        const next = union(d, r);
+        if (next.some((v, j) => v !== d[j])) [boxes[i], grown] = [next, true];
+      }
+      for (let j = boxes.length - 1; j > i; j--) {
+        if (!meet(boxes[i] as DeviceBox, boxes[j] as DeviceBox)) continue;
+        boxes[i] = union(boxes[i] as DeviceBox, boxes[j] as DeviceBox);
+        boxes.splice(j, 1);
+        grown = true;
+      }
     }
   }
-  return [
+  return boxes.map((d) => [
     Math.max(0, Math.floor(d[0])),
     Math.max(0, Math.floor(d[1])),
     Math.min(480, Math.ceil(d[2])),
     Math.min(320, Math.ceil(d[3])),
-  ];
+  ]);
+}
+
+/** Whether `box` (page units, zoom 1) is within `reach` of none of `damage`. */
+function untouchedBy(damage: DeviceBox[], [x, y, w, h]: Box, reach: number): boolean {
+  const k = reach + 6;
+  return damage.every(
+    (d) => x - k >= d[2] || d[0] >= x + w + k || y - k >= d[3] || d[1] >= y + h + k,
+  );
 }
 
 /** How far a small glass lens's backdrop reads reach, with room to spare. */
@@ -1617,8 +1638,8 @@ const GLASS_REACH = 64;
  * The scene and its twin are served to the page (they can be tens of megabytes). On the drag's
  * engine, the clock jumps 12 ms at the `warps[k]`th read of move `k`'s frame and stays ahead: a
  * stall at a chosen point of the call. Answers for every frame its stats, its render-call time
- * and the twin's, whether it held the picture, and its largest channel difference outside
- * `damage` from the frame the gesture started at; and for every release whether it settled
+ * and the twin's, whether it held the picture, and its largest channel difference outside the
+ * `damage` boxes from the frame the gesture started at; and for every release whether it settled
  * exact (both engines), that difference over its frames, and its difference from the twin's.
  * The drag must start exact unless `inexact` (a scene the rest pipeline can't settle).
  */
@@ -1629,7 +1650,7 @@ async function probeDrag(
     scene: Uint8Array | number[];
     twin: Uint8Array | number[];
     gestures: { patches: number[][]; warps?: Record<number, number> }[];
-    damage: DeviceBox;
+    damage: DeviceBox[];
     inexact?: boolean;
   },
 ) {
@@ -1703,7 +1724,7 @@ async function probeDrag(
         let max = 0;
         for (let y = 0; y < 320; y++) {
           for (let x = 0; x < 480; x++) {
-            if (outside && x >= damage[0] && x < damage[2] && y >= damage[1] && y < damage[3])
+            if (outside && damage.some((d) => x >= d[0] && x < d[2] && y >= d[1] && y < d[3]))
               continue;
             const i = (y * 480 + x) * 4;
             for (let c = 0; c < 4; c++)
@@ -1781,9 +1802,12 @@ function median(values: number[]): number {
  * frame clipped by a long path, one under an outline mask drawn with a long path, one in nested
  * layer blurs; glass far from the drag; outline masks with long paths that mask nothing; and,
  * in the scene only (not its twin), 40 hidden layers clipped by 100,000-vertex paths, some with
- * lenses inside, and hidden masks: 4.4 million vertices a drag must never scan. Answers both lists, the drag there and back (the way back
- * with clock jumps at random reads of random moves, three moves in a row at least), and the
- * device box every change and every reader it reaches stays in (`damageOf`).
+ * lenses inside, and hidden masks: 4.4 million vertices a drag must never scan. Sometimes thirty
+ * backdrop blurs over the drag make its repairs coarse. A peer's layer in a right-hand corner is
+ * edited with one move each way, and glass sits between its damage and the drag's. Answers
+ * both lists, the drag there and back (the way back with clock jumps at random reads of random
+ * moves, three moves in a row at least), and the device boxes every change and every reader it
+ * reaches stay in (`damageOf`).
  */
 function randomDragScene(seed: number) {
   const random = seeded(seed);
@@ -1911,13 +1935,34 @@ function randomDragScene(seed: number) {
       reader(inner, [0, 0], box, spread(r1) + spread(r2));
     }
     if (!barFirst) placeBar();
-    // Far from the drag: x 340-410.
-    const far: Box[] = [];
-    for (let n = int(1, 2); n > 0; n--) {
-      const box: Box = [int(340, 410), int(20, 250), int(50, 64), int(50, 64)];
-      far.push(box);
-      reader(ROOT, [0, 0], box);
+    if (random() < 0.5) {
+      // Thirty backdrop blurs over the drag: too costly to repair exactly, so coarse.
+      const box: Box = [x0 - 7, y0 + 6, 30, 25];
+      both(
+        id++,
+        ROOT,
+        wireRect(
+          box[0],
+          box[1],
+          30,
+          25,
+          Array.from({ length: 30 }, () => blurOp(4)),
+        ),
+      );
+      readers.push({ box, reach: 3 * 4 + 16 });
     }
+    // A peer's layer in a corner on the right, edited while the bar moves, and glass in the
+    // other corner: between the drag's damage and the peer's, never in either.
+    const top = random() < 0.5;
+    const peerBox: Box = [int(420, 440), top ? int(8, 30) : int(262, 280), 30, 30];
+    const peer = (color: [number, number, number, number]) =>
+      wireRect(peerBox[0], peerBox[1], 30, 30, [solidFill(color)]);
+    both(98, ROOT, peer([0.55, 0.2, 0.85, 1]));
+    const far: Box[] = [
+      [int(340, 400), top ? int(200, 250) : int(20, 60), int(50, 64), int(50, 64)],
+    ];
+    if (random() < 0.5) far.push([int(340, 410), int(20, 250), int(50, 64), int(50, 64)]);
+    for (const box of far) reader(ROOT, [0, 0], box);
     // Masks that mask nothing, far off the page.
     for (let n = 0; n < 6; n++) {
       both(
@@ -1958,25 +2003,48 @@ function randomDragScene(seed: number) {
       Math.max(...xs) - Math.min(...xs) + 14 + 2 * barPad,
       Math.max(...ys) - Math.min(...ys) + 36 + 2 * barPad,
     ];
-    const damage = damageOf(sweep, readers);
-    // Glass wholly out of the damage's reach must exist, or nothing could show a flash.
-    const untouched = far.filter(([x, y, w, h]) => {
-      const k = GLASS_REACH + 6;
-      return (
-        x - k >= damage[2] || damage[0] >= x + w + k || y - k >= damage[3] || damage[1] >= y + h + k
-      );
-    });
-    if (untouched.length === 0) continue;
-    const patch = (k: number, x: number, y: number) => {
+    const damage = damageOf([sweep, peerBox], readers);
+    // Glass wholly out of the damage's reach, inside the box round all of it (between the
+    // drag's and the peer's), must exist, or nothing could show a flash there.
+    const round = damage.reduce((a, b) => [
+      Math.min(a[0], b[0]),
+      Math.min(a[1], b[1]),
+      Math.max(a[2], b[2]),
+      Math.max(a[3], b[3]),
+    ]);
+    const untouched = far.filter(
+      (box) =>
+        untouchedBy(damage, box, GLASS_REACH) &&
+        box[0] < round[2] &&
+        round[0] < box[0] + box[2] &&
+        box[1] < round[3] &&
+        round[1] < box[1] + box[3],
+    );
+    if (damage.length < 2 || untouched.length === 0) continue;
+    // The peer's edit lands with one move each way.
+    const [peerThere, peerBack] = [int(1, 6), int(0, 6)];
+    const patch = (k: number, x: number, y: number, color?: [number, number, number, number]) => {
       const p = new ListWriter(k, k + 1);
       p.transform(2, [1, 0, 0, 1, x, y]);
+      if (color) p.set(98, ROOT, peer(color));
       return [...p.finish()];
     };
-    const there = xs.slice(1).map((x, k) => patch(k + 1, x, ys[k + 1] ?? y0));
+    const there = xs
+      .slice(1)
+      .map((x, k) =>
+        patch(k + 1, x, ys[k + 1] ?? y0, k === peerThere ? [0.3, 0.8, 0.2, 1] : undefined),
+      );
     const back = xs
       .slice(0, -1)
       .reverse()
-      .map((x, k) => patch(k + 9, x, ys[xs.length - 2 - k] ?? y0));
+      .map((x, k) =>
+        patch(
+          k + 9,
+          x,
+          ys[xs.length - 2 - k] ?? y0,
+          k === peerBack ? [0.95, 0.6, 0.1, 1] : undefined,
+        ),
+      );
     const warps: Record<number, number> = {};
     const run = int(0, back.length - 3);
     for (let k = 0; k < back.length; k++) {
@@ -3074,7 +3142,7 @@ for (const build of ["browser", "webgl"] as const) {
     };
     const twoLensDamage = (xs: number[], more: { box: Box; reach: number }[] = []) =>
       damageOf(
-        [Math.min(95, ...xs), 105, Math.max(95, ...xs) - Math.min(95, ...xs) + 18, 52],
+        [[Math.min(95, ...xs), 105, Math.max(95, ...xs) - Math.min(95, ...xs) + 18, 52]],
         [
           { box: [105, 80, 66, 64], reach: GLASS_REACH },
           { box: [390, 200, 64, 64], reach: GLASS_REACH },
@@ -3207,6 +3275,129 @@ for (const build of ["browser", "webgl"] as const) {
           ).toBe(true);
       });
     }
+
+    // Re-check 7's scene: a bar dragged under a lens beside thirty backdrop blurs (`dense`),
+    // glass in the middle, and a peer's layer far to the right that turns green with the third
+    // move (in the same patch, so both land in one frame).
+    const twoIslands = (dense: boolean) => {
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      const glass = (x: number, y: number, w: number, h: number) =>
+        wireRect(x, y, w, h, [
+          {
+            op: "glass",
+            paths: [0],
+            evenOdd: false,
+            kind: GLASS_KIND.box,
+            inradius: Math.min(18, w / 2),
+            angle: -45,
+            intensity: 40,
+            refraction: 40,
+            depth: 8,
+            dispersion: 10,
+            frost: 2,
+            splay: 0,
+            boxRadii: [0, 0, 0, 0],
+            boxSmoothing: [0, 0, 0, 0],
+          },
+        ]);
+      list.set(1, ROOT, wireRect(0, 0, 600, 440, [solidFill([0.92, 0.9, 0.96, 1])]));
+      for (let i = 0; i < 27; i++) {
+        const color: [number, number, number, number] =
+          i % 2 ? [0.1, 0.4, 0.8, 1] : [0.95, 0.3, 0.2, 1];
+        list.set(10 + i, ROOT, wireRect(i * 20, 0, 8, 440, [solidFill(color)]));
+      }
+      list.set(2, ROOT, wireRect(95, 105, 18, 52, [solidFill([0.99, 0.8, 0.07, 1])]));
+      list.set(3, ROOT, wireRect(382, 181, 36, 45, [solidFill([0.2, 0.9, 0.1, 1])]));
+      list.set(101, ROOT, glass(105, 80, 66, 64));
+      list.set(103, ROOT, glass(387, 200, 64, 64));
+      if (dense)
+        list.set(
+          180,
+          ROOT,
+          wireRect(
+            88,
+            105,
+            30,
+            25,
+            Array.from({ length: 30 }, () => blurOp(4)),
+          ),
+        );
+      list.set(181, ROOT, glass(234, 82, 68, 62));
+      list.set(182, ROOT, wireRect(425, 103, 23, 40, [solidFill([0.8, 0.2, 0.9, 1])]));
+      const patches = [117, 123, 129, 135].map((x, k) => {
+        const p = new ListWriter(k + 1, k + 2);
+        p.transform(2, [1, 0, 0, 1, x, 105]);
+        if (k === 2) p.set(182, ROOT, wireRect(425, 103, 23, 40, [solidFill([0.4, 0.8, 0.1, 1])]));
+        return [...p.finish()];
+      });
+      return { list: [...list.finish()], patches };
+    };
+
+    test("a peer edit far from a coarse drag never redraws the glass between them", async ({
+      page,
+    }) => {
+      // The review of #394 (re-check 7, P2): the repair ledger kept one box round every change,
+      // so a peer's edit far from the drag stretched it over the glass between them, and the
+      // coarse repair drew that glass coarsely (3,973 px, up to 166/255) until release. The
+      // ledger keeps separate boxes now, each repaired by its own crop, and the frame on screen
+      // stays outside all of them.
+      test.setTimeout(240_000);
+      const { list, patches } = twoIslands(true);
+      // Everything left of the middle glass and everything right of it; the strip between
+      // (x 225-310, the glass at 234-302 over stripes) never changes.
+      const [result] = await probeDrag(page, build, {
+        scene: list,
+        twin: list,
+        gestures: [{ patches }],
+        damage: [
+          [0, 0, 225, 320],
+          [310, 0, 480, 320],
+        ],
+      });
+      const details = JSON.stringify(result);
+      const frames = result?.frames ?? [];
+      expect(frames.length, details).toBe(4);
+      for (const frame of frames) {
+        expect(frame.outside, details).toBeLessThanOrEqual(1);
+        expect(frame.held, details).toBe(false);
+      }
+      // Coarse, as the thirty blurs make it (if not, the case is vacuous).
+      expect(
+        frames.some((frame) => !frame.exact),
+        details,
+      ).toBe(true);
+      expect(result?.release.exact, details).toBe(true);
+      expect(result?.release.outside, details).toBeLessThanOrEqual(1);
+      expect(result?.release.error, details).toBeLessThanOrEqual(2);
+    });
+
+    test("separate changes in one frame repair exactly, each in its own crop", async ({ page }) => {
+      // The same drag and peer edit without the blurs: both boxes are exact crops, and every
+      // frame matches an exact whole frame of the same state; the middle glass never changes.
+      test.setTimeout(240_000);
+      const { list, patches } = twoIslands(false);
+      const middle: [number, number, number, number] = [234, 82, 68, 62];
+      const { frames, release } = await replayEdits(
+        page,
+        build,
+        list,
+        patches,
+        { size: [480, 320], zoom: 1, x: 0, y: 0, dpr: 1 },
+        undefined,
+        middle,
+        middle,
+        middle,
+      );
+      const details = JSON.stringify({ frames, release });
+      for (const frame of frames) {
+        expect(frame, details).toMatchObject({ exact: true, plan: 2, held: false });
+        expect(frame.error, details).toBeLessThanOrEqual(2);
+        expect(frame.lensDelta, details).toBe(0);
+      }
+      expect(release.exact, details).toBe(true);
+      expect(release.error, details).toBeLessThanOrEqual(2);
+    });
 
     for (const seed of [1, 2, 3]) {
       test(`generated drags keep untouched pixels, time and release (seed ${seed})`, async ({

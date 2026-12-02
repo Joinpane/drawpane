@@ -1968,7 +1968,9 @@ about 1 KB, paid for twice over. Naga's float math went through `num_traits::Flo
 uses: `num-traits` with `std` drops it, 3.7 KB gzipped of `webgl`. In `compute`, the font parsing
 behind vello_encoding's glyph runs (skrifa, read-fonts) is linked but never runs, since glyphs
 reach it as outlines like every other path: compiled for size, it saves 6.2 KB gzipped. They
-build to 1,472,433 B and 993,420 B.
+build to 1,472,433 B and 993,420 B. The seventh review's fix (damage kept as up to eight
+separate boxes, a crop each, the frame on screen kept outside all of them) brings them to
+1,473,507 B and 994,405 B.
 
 Sizes also depended on the checkout. Panic locations held the Cargo home's path, and its length
 moves the data every address in the code points at: one commit measured 1,476,249 B on CI and

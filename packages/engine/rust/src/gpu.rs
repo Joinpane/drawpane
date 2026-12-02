@@ -895,30 +895,44 @@ pub enum Repair {
     Tiles,
 }
 
+/// Merges the boxes in `list` that meet until none do.
+fn merge_meeting(list: &mut Vec<IRect>) {
+    let mut i = 0;
+    while i < list.len() {
+        match (i + 1..list.len()).find(|&j| list[i].meets(list[j])) {
+            Some(j) => {
+                let b = list.swap_remove(j);
+                list[i] = list[i].union(b);
+                i = 0;
+            }
+            None => i += 1,
+        }
+    }
+}
+
 /// `damage` grown until no backdrop reader in `effects` is cut by it: a reader drawn coarsely
-/// inside is drawn so throughout, or keeps the pixels on screen. A pass over the list each time it
-/// grows: a chain of readers stays fast. None once `past` says planning is out of time.
-fn whole_readers(effects: &[Effect], mut damage: IRect, size: (u32, u32), past: &dyn Fn() -> bool) -> Option<IRect> {
+/// inside is drawn so throughout, or keeps the pixels on screen. Boxes that come to meet merge,
+/// and the rest stay apart: what's between separate changes is the frame on screen. A pass over
+/// the list each time it grows: a chain of readers stays fast. False once `past` says planning
+/// is out of time.
+fn whole_readers(effects: &[Effect], damage: &mut Vec<IRect>, size: (u32, u32), past: &dyn Fn() -> bool) -> bool {
     loop {
         if past() {
-            return None;
+            return false;
         }
-        let before = damage;
-        for f in effects.iter().filter(|f| f.reader) {
-            // Inclusive, as the device box it meets: on whole pixels, `around` changes nothing.
-            let r = IRect::around(f.rect);
-            if r.x0 <= damage.x1 && damage.x0 <= r.x1 && r.y0 <= damage.y1 && damage.y0 <= r.y1 {
-                let r = r.clamp(size.0 as i32, size.1 as i32);
-                damage = IRect {
-                    x0: damage.x0.min(r.x0),
-                    y0: damage.y0.min(r.y0),
-                    x1: damage.x1.max(r.x1),
-                    y1: damage.y1.max(r.y1),
-                };
+        let before = damage.clone();
+        for d in damage.iter_mut() {
+            for f in effects.iter().filter(|f| f.reader) {
+                // Inclusive, as the device box it meets: on whole pixels, `around` changes nothing.
+                let r = IRect::around(f.rect);
+                if r.meets(*d) {
+                    *d = d.union(r.clamp(size.0 as i32, size.1 as i32));
+                }
             }
         }
-        if damage == before {
-            return Some(damage);
+        merge_meeting(damage);
+        if *damage == before {
+            return true;
         }
     }
 }
@@ -1928,11 +1942,11 @@ pub struct Gpu {
     /// Calls in a row a repair held the frame on screen (the GPU behind, or planning out of time):
     /// none since a frame of the current state was shown, since release.
     repair_behind: u8,
-    /// Where the frame being drawn may differ from the one on screen (`cur`): outside it, `cur`
-    /// shows this state, and a frame that drew only inside it (true) or isn't exact takes those
-    /// pixels from it as it's presented (`finish_frame`). Set by `repair_edit` for this call;
-    /// the next present, call or edit forgets it.
-    pub(crate) keep: Option<(IRect, bool)>,
+    /// Where the frame being drawn may differ from the one on screen (`cur`), in separate boxes:
+    /// outside them `cur` shows this state, and a frame that drew only inside them (true) or
+    /// isn't exact takes those pixels from it as it's presented (`finish_frame`). Set by
+    /// `repair_edit` for this call; the next present, call or edit forgets it.
+    pub(crate) keep: Option<(Vec<IRect>, bool)>,
     /// Tiles a held retained camera already refused because no slot could hold the
     /// drawn tile or its bake hit a limit, so the hold skips them for the tiles
     /// behind them and never retries one. Keyed by the camera, size and generation
@@ -9037,20 +9051,20 @@ impl Gpu {
                 && store.provisional_shown().is_none()
                 && self.pending_images.keys().next().is_none()
         })?;
-        let changed = self.tiles.repair().map(|r| view.transform_rect_bbox(r));
-        if changed.is_none() && shown.0 != generation {
+        let changed = self.tiles.repair();
+        if changed.is_empty() && shown.0 != generation {
             return None;
         }
+        // Separate changes stay apart: what's between them is the frame on screen.
         let device = |r: Rect| IRect::around(r).clamp(size.0 as i32, size.1 as i32);
-        let mut damage = changed.map_or(
-            IRect {
-                x0: 0,
-                y0: 0,
-                x1: 0,
-                y1: 0,
-            },
-            |r| device(r.inflate(2.0, 2.0)),
-        );
+        let mut damage: Vec<IRect> = Vec::new();
+        for r in changed {
+            let d = device(view.transform_rect_bbox(*r).inflate(2.0, 2.0));
+            if !d.is_empty() {
+                damage.push(d);
+            }
+        }
+        merge_meeting(&mut damage);
         if damage.is_empty() {
             // Nothing changed in view: the frame shown is this state's.
             let stats = DrawStats {
@@ -9106,10 +9120,13 @@ impl Gpu {
                 .filter(|f| meets(f.rect, r))
                 .fold((0, false), |(n, g), f| (n + f.passes, g || f.generic))
         };
-        let (mut passes, mut generic, mut x0, mut y0, mut need, mut cw, mut ch) = (0, false, 0, 0, (0, 0), 0, 0);
+        // A crop for each box of the damage, at its origin on the level grid with an apron of the
+        // readers' reach; they share one scratch size.
+        let mut crops: Vec<(IRect, i32, i32)> = Vec::new();
+        let (mut passes, mut generic, mut need, mut cw, mut ch) = (0, false, (0, 0), 0, 0);
         // A frame drawn some other way: the retained tiles, or an exact whole frame.
         let mut fallback = None;
-        for widen in [false, true] {
+        'plan: for widen in [false, true] {
             if widen {
                 if !self.repair_soft && fallback.is_none() {
                     break;
@@ -9117,29 +9134,42 @@ impl Gpu {
                 // Coarse readers take in the whole footprint of every reader the copy reaches: a
                 // lens is coarse throughout or keeps the pixels on screen. So does what a
                 // fallback keeps of the frame on screen.
-                let Some(grown) = whole_readers(&effects, damage, size, &past) else {
+                if !whole_readers(&effects, &mut damage, size, &past) {
                     return self.repair_hold();
-                };
-                damage = grown;
+                }
                 if fallback.is_some() {
                     break;
                 }
             }
-            // Readers reaching past the largest apron: the retained tiles, not a whole walk.
-            let Some(halo) = halo_for(rect(damage)) else {
-                fallback = Some(Repair::Tiles);
-                continue;
-            };
-            (x0, y0) = (snap(damage.x0 - halo, grid.0), snap(damage.y0 - halo, grid.1));
-            need = ((damage.x1 + halo - x0) as u32, (damage.y1 + halo - y0) as u32);
-            (cw, ch) = (fit(need.0, last.0, size.0, halo), fit(need.1, last.1, size.1, halo));
-            // Priced over what the walk replays: the whole crop, spare room included.
-            (passes, generic) = priced(Rect::new(
-                f64::from(x0),
-                f64::from(y0),
-                f64::from(x0) + f64::from(cw),
-                f64::from(y0) + f64::from(ch),
-            ));
+            crops.clear();
+            let mut apron = 0;
+            need = (0, 0);
+            for &d in &damage {
+                // Readers reaching past the largest apron: the retained tiles, not a whole walk.
+                let Some(halo) = halo_for(rect(d)) else {
+                    fallback = Some(Repair::Tiles);
+                    continue 'plan;
+                };
+                let (x0, y0) = (snap(d.x0 - halo, grid.0), snap(d.y0 - halo, grid.1));
+                need = (
+                    need.0.max((d.x1 + halo - x0) as u32),
+                    need.1.max((d.y1 + halo - y0) as u32),
+                );
+                apron = apron.max(halo);
+                crops.push((d, x0, y0));
+            }
+            (cw, ch) = (fit(need.0, last.0, size.0, apron), fit(need.1, last.1, size.1, apron));
+            // Priced over what the walks replay: each whole crop, spare room included.
+            (passes, generic) = (0, false);
+            for &(_, x0, y0) in &crops {
+                let (p, q) = priced(Rect::new(
+                    f64::from(x0),
+                    f64::from(y0),
+                    f64::from(x0) + f64::from(cw),
+                    f64::from(y0) + f64::from(ch),
+                ));
+                (passes, generic) = (passes + p, generic || q);
+            }
             if self.repair_soft {
                 continue;
             }
@@ -9171,10 +9201,9 @@ impl Gpu {
         // keeps the frame on screen outside the damage grown to whole readers.
         let refused = |gpu: &mut Self, e: EngineError| {
             gpu.keep = (e.code == ErrorCode::Limit).then(|| {
-                (
-                    whole_readers(&effects, damage, size, &|| false).unwrap_or(damage),
-                    false,
-                )
+                let mut whole = damage.clone();
+                whole_readers(&effects, &mut whole, size, &|| false);
+                (whole, false)
             });
             Some(if gpu.keep.is_some() {
                 Repair::Tiles
@@ -9208,67 +9237,68 @@ impl Gpu {
             return refused(self, e);
         }
         self.repair_gesture = true;
-        let crop = Frame {
-            width: cw as u16,
-            height: ch as u16,
-            view: Affine::translate((-f64::from(x0), -f64::from(y0))) * view,
-            detail: false,
-            area: IRect {
-                x0: 0,
-                y0: 0,
-                x1: cw as i32,
-                y1: ch as i32,
-            },
-        };
-        self.masks.begin_frame();
-        self.blur.begin_frame();
-        self.shadow.begin_frame();
-        self.atlas.at = (0, 0, 0);
-        self.scene.reset_and_resize(crop.width, crop.height);
-        self.readers.begin_frame();
-        self.bump_backdrop_gen();
         self.begin_frame_timestamp();
-        let (sx, sy) = (damage.x0 - x0, damage.y0 - y0);
-        let (dw, dh) = damage.size();
-        // Only the damage is copied back: glass draws no further, and lenses wholly in the apron
-        // are skipped, unless a generic read in the crop could sample glass output there.
-        let glass_area = (!generic).then_some(IRect {
-            x0: sx,
-            y0: sy,
-            x1: sx + dw as i32,
-            y1: sy + dh as i32,
-        });
-        self.begin_active(None, None, glass_area, (sx, sy), crop.view, cw, ch, background, soft);
-        // Glass masks are packed and rasterized together, as tiles and whole frames do.
-        if !soft && let Err(e) = self.prepare_glass_masks(store, &crop) {
-            self.discard_draw();
-            return refused(self, e);
-        }
         // The rest of the frame is the one on screen, copied as it's presented.
-        self.keep = Some((damage, true));
-        let mut verbs = store.limits.frame_verbs;
-        let mut stats = match exec::draw_split(store, self, &crop, &store.limits, &mut verbs, &Split::all(), soft) {
-            Ok(stats) => stats,
-            Err(e) => {
+        self.keep = Some((damage.clone(), true));
+        let (mut stats, mut reduced) = (DrawStats::default(), 0);
+        for &(d, x0, y0) in &crops {
+            let crop = Frame {
+                width: cw as u16,
+                height: ch as u16,
+                view: Affine::translate((-f64::from(x0), -f64::from(y0))) * view,
+                detail: false,
+                area: IRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: cw as i32,
+                    y1: ch as i32,
+                },
+            };
+            let at = now();
+            self.masks.begin_frame();
+            self.blur.begin_frame();
+            self.shadow.begin_frame();
+            self.atlas.at = (0, 0, 0);
+            self.scene.reset_and_resize(crop.width, crop.height);
+            self.readers.begin_frame();
+            self.bump_backdrop_gen();
+            let (sx, sy) = (d.x0 - x0, d.y0 - y0);
+            let (dw, dh) = d.size();
+            // Only the damage is copied back: glass draws no further, and lenses wholly in the
+            // apron are skipped, unless a generic read in the crop could sample glass output there.
+            let glass_area = (!generic).then_some(IRect {
+                x0: sx,
+                y0: sy,
+                x1: sx + dw as i32,
+                y1: sy + dh as i32,
+            });
+            self.begin_active(None, None, glass_area, (sx, sy), crop.view, cw, ch, background, soft);
+            // Glass masks are packed and rasterized together, as tiles and whole frames do.
+            if !soft && let Err(e) = self.prepare_glass_masks(store, &crop) {
                 self.discard_draw();
                 return refused(self, e);
             }
-        };
-        let copy = (
-            false,
-            dst,
-            (sx as u32, sy as u32),
-            (damage.x0 as u32, damage.y0 as u32, dw, dh),
-        );
-        // It discards the draw when it fails: `cur` stays, and nothing is marked exact.
-        let active = match self.finish_scratch_to_frame(Some(copy), 3, None) {
-            Ok(active) => active,
-            Err(e) => return refused(self, e),
-        };
+            let mut verbs = store.limits.frame_verbs;
+            let drawn = match exec::draw_split(store, self, &crop, &store.limits, &mut verbs, &Split::all(), soft) {
+                Ok(drawn) => drawn,
+                Err(e) => {
+                    self.discard_draw();
+                    return refused(self, e);
+                }
+            };
+            let copy = (false, dst, (sx as u32, sy as u32), (d.x0 as u32, d.y0 as u32, dw, dh));
+            // It discards the draw when it fails: `cur` stays, and nothing is marked exact.
+            let active = match self.finish_scratch_to_frame(Some(copy), 3, None) {
+                Ok(active) => active,
+                Err(e) => return refused(self, e),
+            };
+            stats.add(&drawn);
+            reduced += active.total_reduced;
+            active.record_into(&mut stats, now() - at);
+        }
         // Exact only over an exact frame, with settled readers and nothing reduced.
-        let exact = shown.2 && !soft && stats.exact() && active.total_reduced == 0;
+        let exact = shown.2 && !soft && stats.exact() && reduced == 0;
         let ms = now() - t0;
-        active.record_into(&mut stats, ms);
         if !soft && passes >= 8 {
             // One slow call (a GC pause, a driver stall) moves the estimate by half at most.
             let per_pass = ((ms - REPAIR_BASE_MS).max(0.0) / f64::from(passes)).min(3.0 * self.repair_ms_per_pass);
@@ -10951,7 +10981,7 @@ impl Gpu {
         // not exact, takes those pixels from it, so nothing there changes until an exact frame
         // replaces it, whichever way this one was drawn (`repair_edit`). It holds for this frame
         // only: later edits may change what's outside.
-        if let (Some((k, partial)), Some(cur), Some(last)) = (self.keep.take(), self.cur, self.last)
+        if let (Some((keep, partial)), Some(cur), Some(last)) = (self.keep.take(), self.cur, self.last)
             && cur != frame
             && (partial || !stats.exact)
         {
@@ -10959,16 +10989,35 @@ impl Gpu {
                 pending_encoder.get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
             let (src, dst) = (&self.frames[cur].texture, &self.frames[frame].texture);
             let (w, h) = (last.size.0 as i32, last.size.1 as i32);
-            for (x0, y0, x1, y1) in [
-                (0, 0, w, k.y0),
-                (0, k.y1, w, h),
-                (0, k.y0, k.x0, k.y1),
-                (k.x1, k.y0, w, k.y1),
-            ] {
-                if x1 > x0 && y1 > y0 {
-                    let at = (x0 as u32, y0 as u32);
-                    copy_rect(encoder, src, dst, at, at, ((x1 - x0) as u32, (y1 - y0) as u32));
+            // Bands between the kept boxes' edges, top down; in each, the spans no box covers.
+            let mut y0 = 0;
+            while y0 < h {
+                let y1 = keep.iter().fold(h, |m, k| {
+                    let m = if k.y0 > y0 { m.min(k.y0) } else { m };
+                    if k.y1 > y0 { m.min(k.y1) } else { m }
+                });
+                let mut x = 0;
+                while x < w {
+                    let next = keep.iter().fold((w, w), |m, k| {
+                        if k.y0 <= y0 && k.y1 >= y1 && k.x1 > x {
+                            m.min((k.x0, k.x1))
+                        } else {
+                            m
+                        }
+                    });
+                    if next.0 > x {
+                        copy_rect(
+                            encoder,
+                            src,
+                            dst,
+                            (x as u32, y0 as u32),
+                            (x as u32, y0 as u32),
+                            ((next.0 - x) as u32, (y1 - y0) as u32),
+                        );
+                    }
+                    x = next.1;
                 }
+                y0 = y1;
             }
         }
         self.check()?;
