@@ -3909,6 +3909,191 @@ for (const build of ["browser", "webgl"] as const) {
       expect(result.release, details).toBe(true);
     });
 
+    // Draws `scene` whole at rest, then in each animation frame a move's patches and a moving
+    // frame, then a whole frame at rest. Answers each frame's plan, exactness and submissions,
+    // and the colour at `probes` in every frame and at rest after. With `stall`, the GPU's
+    // completions are kept back while it moves, as on a GPU behind (no read-backs then).
+    const peersDrive = async (
+      page: Page,
+      scene: number[],
+      moves: number[][][],
+      opts: {
+        size: [number, number];
+        pan?: [number, number];
+        probes?: [number, number][];
+        stall?: boolean;
+      },
+    ) => {
+      await openEngine(page, build);
+      const body = Buffer.from(Uint8Array.from(scene));
+      await page.route(`${origin}/probe-scene`, (route) =>
+        route.fulfill({ body, contentType: "application/octet-stream" }),
+      );
+      const expectedBackend = build === "webgl" ? "webgl2" : "webgpu";
+      return page.evaluate(
+        async ({ moves, expectedBackend, size: [w, h], pan, probes, stall }) => {
+          const name = "/engine.js";
+          const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
+          await glue.default({ module_or_path: "/engine_bg.wasm" });
+          const requireOk = (out: { ok: boolean; message: string; free(): void }) => {
+            const { ok, message } = out;
+            out.free();
+            if (!ok) throw new Error(message);
+          };
+          let held = false;
+          const waiting: (() => void)[] = [];
+          if (stall && expectedBackend === "webgpu") {
+            const done = GPUQueue.prototype.onSubmittedWorkDone;
+            GPUQueue.prototype.onSubmittedWorkDone = function () {
+              const real = done.call(this);
+              if (!held) return real;
+              const later = new Promise<void>((go) => waiting.push(go));
+              return Promise.all([real, later]).then(() => undefined);
+            };
+          } else if (stall) {
+            const wait = WebGL2RenderingContext.prototype.clientWaitSync;
+            WebGL2RenderingContext.prototype.clientWaitSync = function (...args) {
+              return held ? this.TIMEOUT_EXPIRED : wait.apply(this, args);
+            };
+          }
+          const engine = new glue.Engine(0, 0);
+          const device = await glue.createGpu(null, 0);
+          try {
+            if (device.backend !== expectedBackend) throw new Error(`got ${device.backend}`);
+            if (!engine.attachGpu || !engine.renderGpu) throw new Error("no GPU entry points");
+            requireOk(engine.attachGpu(device));
+          } finally {
+            device.free();
+          }
+          const list = new Uint8Array(await (await fetch("/probe-scene")).arrayBuffer());
+          requireOk(engine.apply(list));
+          const bg = new Float32Array([1, 1, 1, 1]);
+          const draw = (moving: boolean) => {
+            const out = engine.renderGpu?.(
+              w,
+              h,
+              1,
+              pan[0],
+              pan[1],
+              1,
+              bg,
+              moving,
+              moving ? 4 : 0,
+              true,
+            );
+            if (!out) throw new Error("no GPU renderer");
+            const row = { plan: out.plan, exact: out.exact, submits: out.submits };
+            requireOk(out);
+            return row;
+          };
+          const sample = async () => {
+            await engine.gpuFinished?.();
+            const shown = await engine.gpuPixels?.();
+            if (!(shown instanceof Uint8Array)) throw new Error(shown?.message ?? "no read-back");
+            return probes.map(([x, y]) =>
+              Array.from(shown.slice((y * w + x) * 4, (y * w + x) * 4 + 4)),
+            );
+          };
+          try {
+            const start = draw(false);
+            if (!start.exact) throw new Error("the drag must start exact");
+            await sample();
+            held = stall;
+            const rows = [];
+            for (const patches of moves) {
+              await new Promise(requestAnimationFrame);
+              for (const patch of patches) requireOk(engine.apply(new Uint8Array(patch)));
+              const row = draw(true);
+              rows.push({ ...row, probes: stall ? [] : await sample() });
+            }
+            held = false;
+            for (const go of waiting) go();
+            await engine.gpuFinished?.();
+            const rest = draw(false);
+            return { rows, rest: { ...rest, probes: await sample() } };
+          } finally {
+            engine.free();
+          }
+        },
+        {
+          moves,
+          expectedBackend,
+          size: opts.size,
+          pan: opts.pan ?? [0, 0],
+          probes: opts.probes ?? [],
+          stall: opts.stall ?? false,
+        },
+      );
+    };
+
+    test("a reader too wide for a repair's apron keeps to the moving path, which shows every edit", async ({
+      page,
+    }) => {
+      // The review of #394 (re-check 10, P2): a peer moved a radius-1,500 backdrop blur over a
+      // panel and recoloured it on the first move. The repair handed that frame to the retained
+      // tiles, which drew one tile and kept the old panel as a stand-in, then took the tiles'
+      // frame as its own and copied the old panel and blur for seven moves (170/255; main shows
+      // the edit from the first move). A gesture that leaves the repair keeps to main's moving
+      // path until release, and a repair continues only from a presentation it composed.
+      test.setTimeout(240_000);
+      const list = new ListWriter(0xffffffff, 1);
+      list.reset();
+      list.set(1, ROOT, wireRect(0, 0, 1600, 960, [solidFill([0.92, 0.87, 0.75, 1])]));
+      for (let i = 0; i < 75; i++) {
+        const tint: Color = i % 2 ? [0.1, 0.2, 0.8, 1] : [0.9, 0.2, 0.1, 1];
+        list.set(10 + i, ROOT, wireRect(20 * i, 0, 8, 960, [solidFill(tint)]));
+      }
+      const panel = (color: Color) => wireRect(94, 85, 120, 150, [solidFill(color)]);
+      list.set(90, ROOT, panel([0, 0.1, 0.4, 1]));
+      list.set(91, ROOT, wireRect(4000, 89, 95, 96, [blurOp(1500)]));
+      list.set(92, ROOT, wireRect(1210, 668, 22, 60, [solidFill([0.3, 0.2, 0.3, 1])]));
+      list.set(93, ROOT, card([1203, 658, 76, 82], 0));
+      let revision = 1;
+      const moves = Array.from({ length: 8 }, (_, i) => {
+        const drag = new ListWriter(revision, ++revision);
+        drag.transform(92, [1, 0, 0, 1, 1213 + i * 3, 668]);
+        if (i !== 0) return [[...drag.finish()]];
+        const peer = new ListWriter(revision, ++revision);
+        peer.transform(91, [1, 0, 0, 1, 115, 89]);
+        peer.set(90, ROOT, panel([0.05, 0.77, 0.05, 1]));
+        return [[...drag.finish()], [...peer.finish()]];
+      });
+      // The panel, and the blur over it.
+      const result = await peersDrive(page, [...list.finish()], moves, {
+        size: [1600, 960],
+        probes: [
+          [100, 210],
+          [170, 132],
+        ],
+      });
+      const details = JSON.stringify(result);
+      const [panelAtRest, readerAtRest] = result.rest.probes;
+      for (const row of result.rows) expect(row.probes[0], details).toEqual(panelAtRest);
+      expect(result.rows.at(-1)?.probes[1], details).toEqual(readerAtRest);
+    });
+
+    test("peers' edits past what a repair keeps apart never wait for the GPU", async ({ page }) => {
+      // The review of #394 (re-check 10, P2): 22 peers' edits in bands of their own (67 copies
+      // back from the frame on screen, past the 64 a repair takes) arrived while the GPU was
+      // behind. The repair held for the GPU before it counted them: 8 calls held over 125 ms on
+      // WebGPU and 5 over 81 ms on WebGL2, while main submitted on all 10. Whether a repair
+      // can run is decided first now; one that can't goes to the moving path at once.
+      test.setTimeout(240_000);
+      const { scene, boxes } = peersPage([721, 481], (list) => {
+        list.set(100, ROOT, card([59, 43, 57, 83], 0));
+        return Array.from({ length: 22 }, (_, i): Box => [60 + (i % 6) * 80, 13 + i * 20, 7, 8]);
+      });
+      const moves = peerMoves(boxes, 10, (i) => (i === 2 ? tints[1] : undefined));
+      const result = await peersDrive(page, scene, moves, {
+        size: [721, 481],
+        pan: [-0.375, 0.25],
+        stall: true,
+      });
+      const details = JSON.stringify(result);
+      for (const row of result.rows.slice(2)) expect(row.submits, details).toBeGreaterThan(0);
+      expect(result.rest.exact, details).toBe(true);
+    });
+
     for (const [seed, mode] of [
       [1, "plain"],
       [2, "plain"],
@@ -4068,37 +4253,6 @@ for (const build of ["browser", "webgl"] as const) {
       const baseline = plain.at(-1)?.booked ?? -2;
       expect(baseline, details).toBeGreaterThan(0);
       expect(after, details).toBe(baseline);
-    });
-
-    test("a reader too wide for a repair's apron keeps to the retained tiles", async ({ page }) => {
-      // The review of #394 (re-check 4, P2): a reader reaching past the largest apron made the
-      // repair give up to the moving path, which drew the whole view with its reader halo in
-      // one call (9-23 ms against a 4 ms budget). It now keeps to the retained tiles.
-      test.setTimeout(240_000);
-      const list = new ListWriter(0xffffffff, 1);
-      list.reset();
-      list.set(1, ROOT, wireRect(0, 0, 480, 320, [solidFill([0.92, 0.87, 0.75, 1])]));
-      for (let i = 0; i < 24; i++) {
-        list.set(
-          10 + i,
-          ROOT,
-          wireRect(20 * i, 0, 8, 320, [solidFill(i % 2 ? [0.1, 0.2, 0.8, 1] : [0.9, 0.2, 0.1, 1])]),
-        );
-      }
-      list.set(2, ROOT, wireRect(3200, 89, 95, 96, [blurOp(1500)]));
-      const moves = movesOf(2, [115, 120, 131, 145], 89);
-      const rows = await driveEngine(
-        page,
-        build,
-        [...list.finish()],
-        [{ draw: "rest" }, ...moves.flatMap((apply) => [{ apply }, { draw: "move" as const }])],
-      );
-      const details = JSON.stringify(rows);
-      const moving = rows.filter((row) => row.plan >= 0).slice(1);
-      expect(moving.length, details).toBe(4);
-      // Plan 4 is the whole view with its reader halo.
-      for (const row of moving) expect(row, details).toMatchObject({ exact: false });
-      for (const row of moving) expect(row.plan, details).not.toBe(4);
     });
 
     test("one slow repair doesn't keep later drags coarse", async ({ page }) => {

@@ -1973,7 +1973,9 @@ separate boxes, a crop each, the frame on screen kept outside all of them) bring
 1,473,507 B and 994,405 B, and the eighth's (an exact region kept box by box apart from the
 boxes crops group it into) to 1,474,184 B and 995,178 B. The ninth's (a repair only from an exact
 frame and within 32 boxes and 64 copies, otherwise the moving path until release) leaves them at
-1,473,957 B and 995,285 B.
+1,473,957 B and 995,285 B, and the tenth's (a repair continues only from a presentation it
+composed, decides before it waits, and has no retained-tiles fallback) at 1,473,785 B and
+994,827 B.
 
 Sizes also depended on the checkout. Panic locations held the Cargo home's path, and its length
 moves the data every address in the code points at: one commit measured 1,476,249 B on CI and

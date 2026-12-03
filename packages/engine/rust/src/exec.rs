@@ -257,7 +257,7 @@ impl IRect {
     }
     /// The boxes of a `w` x `h` frame outside all of `boxes`, disjoint: bands between the boxes'
     /// edges, top down, and in each the spans no box covers, left to right. `n` boxes in bands of
-    /// their own, one after another, take `3n + 1`.
+    /// their own, one after another, take `3n + 1`; boxes sharing bands take more.
     pub fn outside(boxes: &[Self], w: i32, h: i32) -> Vec<Self> {
         let mut out = Vec::new();
         let mut y0 = 0;
@@ -7574,11 +7574,16 @@ mod outside_tests {
     }
 
     #[test]
-    fn boxes_in_bands_of_their_own_take_three_copies_each_and_one() {
-        // A repair's worst layout for its copies: no two boxes share a band.
+    fn copies_grow_with_how_boxes_share_bands() {
+        // Boxes in bands of their own, one after another, take 3n + 1: 21 of them reach a
+        // repair's cap of 64.
         let boxes: Vec<IRect> = (0..21)
             .map(|k| rect(3 * k + 1, 3 * k + 1, 3 * k + 2, 3 * k + 2))
             .collect();
         assert_eq!(check(&boxes, 66, 66).len(), 64);
+        // Side by side with nested spans, each band holds more of them: 8 take 81. No layout is
+        // the worst for a given count, so the repair counts its copies instead.
+        let boxes: Vec<IRect> = (0..8).map(|i| rect(4 * i + 1, i + 1, 4 * i + 2, 17 - i)).collect();
+        assert_eq!(check(&boxes, 34, 18).len(), 81);
     }
 }

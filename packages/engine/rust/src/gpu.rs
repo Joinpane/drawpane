@@ -883,21 +883,11 @@ const REPAIR_BASE_MS: f64 = 1.0;
 /// twice a T4's (0.03 ms).
 const REPAIR_MS_PER_PASS: f64 = 0.06;
 
-/// What `Gpu::repair_edit` did.
-pub enum Repair {
-    /// A frame was presented: the repaired one, the one shown unchanged, or the one on screen
-    /// again while the GPU catches up.
-    Shown(Result<DrawStats>),
-    /// A limit stopped the crop: the retained tiles' moving path draws the frame, never a walk of
-    /// the whole page in one call.
-    Tiles,
-}
-
 /// Boxes a repair's exact region keeps at most: past them (`compact`), the gesture keeps to the
-/// moving path.
+/// moving path until release.
 const REPAIR_KEPT: usize = 32;
 /// Copies from the frame on screen one repaired frame takes at most (`kept_copies`): past them,
-/// the gesture keeps to the moving path.
+/// the gesture keeps to the moving path until release.
 const REPAIR_COPIES: usize = 64;
 /// Crops one repair draws at most: their boxes group the exact region's (`crop_groups`).
 const REPAIR_CROPS: usize = 8;
@@ -2003,18 +1993,19 @@ pub struct Gpu {
     /// Calls in a row a repair held the frame on screen (the GPU behind, or planning out of time):
     /// none since a frame of the current state was shown, since release.
     repair_behind: u8,
-    /// The boxes of the frame being drawn where it can't differ from the one on screen (`cur`),
-    /// which shows this state there: a frame that drew only outside them (true) or isn't exact
-    /// takes them from it as it's presented (`finish_frame`). Set by `repair_edit` for this call;
-    /// the next present, call or edit forgets it.
-    pub(crate) keep: Option<(Vec<IRect>, bool)>,
-    /// This gesture keeps to the moving path: a repair couldn't run safely (the frame on screen
-    /// not exact where it would start, or too much changed to keep apart), so quality doesn't
-    /// switch back and forth until release.
+    /// The boxes of the frame a repair draws where it can't differ from the one on screen
+    /// (`cur`), which shows this state there: the repair drew only inside the rest, so these are
+    /// taken from it as it's presented (`finish_frame`). Set by `repair_edit` for this call; the
+    /// next present, call or edit forgets it.
+    pub(crate) keep: Option<Vec<IRect>>,
+    /// This gesture left the repair for main's moving path until release, so quality doesn't
+    /// switch back and forth.
     repair_off: bool,
-    /// The frame this gesture's repairs (or their retained-tiles fallback) last put on screen: a
-    /// repair over an inexact frame continues only from one of its own.
-    repair_cur: Option<usize>,
+    /// Frames presented (`finish_frame`), whichever way they were drawn.
+    published: u64,
+    /// The presentation this gesture's repair last composed itself: a repair over an inexact
+    /// frame continues only while that is the one on screen.
+    repair_own: Option<u64>,
     /// Tiles a held retained camera already refused because no slot could hold the
     /// drawn tile or its bake hit a limit, so the hold skips them for the tiles
     /// behind them and never retries one. Keyed by the camera, size and generation
@@ -2996,7 +2987,8 @@ impl Gpu {
             repair_behind: 0,
             keep: None,
             repair_off: false,
-            repair_cur: None,
+            published: 0,
+            repair_own: None,
             retained_refused: HashSet::new(),
             retained_refused_at: None,
             retained_halo_refused: HashSet::new(),
@@ -9049,17 +9041,17 @@ impl Gpu {
     /// in the ledger, repaired in one go for the latest state next call. A repair held for
     /// frames can't draw exact readers in time: the gesture's repairs draw them coarsely. The
     /// count starts over once a frame of the current state is shown (`set_shown`) and at release.
-    fn repair_hold(&mut self) -> Option<Repair> {
+    fn repair_hold(&mut self) -> Option<Result<DrawStats>> {
         self.repair_behind = self.repair_behind.saturating_add(1);
         self.repair_soft |= self.repair_behind > 2;
-        Some(Repair::Shown(Ok(DrawStats {
+        Some(Ok(DrawStats {
             presented: true,
             standin: true,
             plan: 1,
             pending: 1,
             in_progress: true,
             ..DrawStats::default()
-        })))
+        }))
     }
 
     /// The camera the frame shown was drawn under (not a retained camera's), if one was.
@@ -9078,16 +9070,19 @@ impl Gpu {
     /// changes stay the ones on screen however the crops are grouped. With settled readers when
     /// the frame shown is exact and the repair fits `REPAIR_FRAME_MS`, and the result is exact.
     /// Else the gesture's repairs draw readers coarsely, taking in the whole of every reader they
-    /// reach, and nothing is marked exact until the rest pipeline draws it so. While the GPU is
-    /// still drawing earlier frames, or planning ran out of time, the frame on screen stays and
-    /// the changes wait for the next call (two calls at most for planning). `Repair::Tiles` when
-    /// a limit stops the crop or its readers reach past the largest apron, keeping the frame on
-    /// screen outside the exact region grown to whole readers. A repair runs only when that is
-    /// simple and safe: from an exact frame on screen, or one this gesture's repairs put there,
-    /// and with the changes kept apart in `REPAIR_KEPT` boxes and `REPAIR_COPIES` copies. Else
-    /// the gesture keeps to the moving path until release (None), so its quality never switches
-    /// back and forth. None also when the camera or size moved or the frame on screen can't be
-    /// proved current: the moving path draws it.
+    /// reach, and nothing is marked exact until the rest pipeline draws it so.
+    ///
+    /// A repair runs only when that is simple and safe, decided before anything waits: from an
+    /// exact frame on screen, or the presentation this gesture's repair composed itself, still on
+    /// screen (counted per presentation, not per frame slot, which comes round again), and with
+    /// the changes kept apart in `REPAIR_KEPT` boxes and `REPAIR_COPIES` copies. Else the gesture
+    /// keeps to main's moving path until release (None), so its quality never switches back and
+    /// forth: so does a camera or size change, a frame on screen that can't be proved current, a
+    /// limit that stops the crop, or readers reaching past the largest apron (the retained tiles
+    /// would show what changed late). A repair that can run holds the frame on screen
+    /// while the GPU is still drawing earlier frames, or when planning ran out of time (two
+    /// calls at most), and what changed waits for the next call. Some when a frame was presented:
+    /// the repaired one, the one shown unchanged, or the one on screen again while held.
     #[allow(clippy::too_many_arguments)]
     pub fn repair_edit(
         &mut self,
@@ -9097,47 +9092,42 @@ impl Gpu {
         generation: u64,
         background: [f32; 4],
         halo_for: impl Fn(Rect) -> Option<i32>,
-    ) -> Option<Repair> {
-        let (cur, last) = (self.cur?, self.last?);
-        if self.repair_off
-            || last.view != view
-            || last.size != size
-            || self.retained_camera_view.is_some()
-            || self.screen.standin.is_some()
-        {
+    ) -> Option<Result<DrawStats>> {
+        // A gesture that left the repair keeps to main's moving path until release.
+        if self.repair_off {
             return None;
         }
+        let (cur, last) = (self.cur?, self.last?);
+        let off = |gpu: &mut Self| {
+            gpu.repair_off = true;
+            gpu.keep = None;
+            None
+        };
+        // Whether a repair can run is decided before anything waits. The frame on screen must be
+        // proved current at this camera and size outside what changed: an exact frame (no
+        // stand-ins, no pending tiles, no coarse readers), or the one this gesture's repair
+        // composed itself, still on screen. What changed is kept box by box, in `REPAIR_KEPT`
+        // boxes and `REPAIR_COPIES` copies. Else the gesture keeps to the moving path.
         let bg_bits = background.map(f32::to_bits);
-        let shown = self.shown.filter(|s| {
-            s.1 == bg_bits
+        let Some(shown) = self.shown.filter(|s| {
+            last.view == view
+                && last.size == size
+                && self.retained_camera_view.is_none()
+                && self.screen.standin.is_none()
+                && s.1 == bg_bits
                 && self.reader_halo.is_none()
                 && !self.image_refined
                 && store.provisional_shown().is_none()
                 && self.pending_images.keys().next().is_none()
-        })?;
-        // A repair starts only from an exact frame (no stand-ins, no pending tiles, no coarse
-        // readers) and continues only from its own; and it keeps what changed box by box. Else
-        // the gesture keeps to the moving path.
-        let off = |gpu: &mut Self| {
-            gpu.repair_off = true;
-            None
-        };
-        if !shown.2 && self.repair_cur != Some(cur) || self.tiles.repair().is_none() {
+                && (s.2 || self.repair_own == Some(self.published))
+        }) else {
             return off(self);
-        }
-        let (t0, submits0) = (now(), self.submits);
-        // On WebGL2 `check` polls, so the GPU's progress is current.
-        if let Err(e) = self.check() {
-            return Some(Repair::Shown(Err(e)));
-        }
-        if self.gpu_behind(1) {
-            // The canvas keeps showing `cur`: presenting it again would only queue another
-            // full blit behind the work being waited for.
-            return self.repair_hold();
-        }
-        let changed = self.tiles.repair()?;
+        };
+        let Some(changed) = self.tiles.repair() else {
+            return off(self);
+        };
         if changed.is_empty() && shown.0 != generation {
-            return None;
+            return off(self);
         }
         // The exact region: where this frame may differ from the one on screen, box by box (never
         // a box round several, which could take in glass no change reached). Crops draw boxes
@@ -9150,7 +9140,23 @@ impl Gpu {
                 exact.push(d);
             }
         }
+        if !compact(&mut exact) || kept_copies(&exact, size).is_none() {
+            return off(self);
+        }
+        let (t0, submits0) = (now(), self.submits);
+        let behind = |gpu: &mut Self| {
+            // On WebGL2 `check` polls, so the GPU's progress is current.
+            if let Err(e) = gpu.check() {
+                return Some(Err(e));
+            }
+            // The canvas keeps showing `cur`: presenting it again would only queue another full
+            // blit behind the work being waited for.
+            if gpu.gpu_behind(1) { gpu.repair_hold() } else { None }
+        };
         if exact.is_empty() {
+            if let Some(held) = behind(self) {
+                return Some(held);
+            }
             // Nothing changed in view: the frame shown is this state's.
             let stats = DrawStats {
                 exact: shown.2,
@@ -9161,9 +9167,9 @@ impl Gpu {
             let result = self.finish_frame(cur, stats, t0, submits0, None);
             if result.is_ok() {
                 self.set_shown(generation, bg_bits, shown.2);
-                self.repair_cur = Some(cur);
+                self.repair_own = Some(self.published);
             }
-            return Some(Repair::Shown(result));
+            return Some(result);
         }
         let rect = |d: IRect| Rect::new(f64::from(d.x0), f64::from(d.y0), f64::from(d.x1), f64::from(d.y1));
         let cost = |gpu: &Self, passes: u32| REPAIR_BASE_MS + gpu.repair_ms_per_pass * f64::from(passes);
@@ -9210,34 +9216,27 @@ impl Gpu {
         // an apron of the readers' reach; they share one scratch size.
         let mut crops: Vec<(IRect, i32, i32)> = Vec::new();
         let (mut passes, mut generic, mut need, mut cw, mut ch) = (0, false, (0, 0), 0, 0);
-        // Readers past the largest apron: the retained tiles draw the frame.
-        let mut fallback = false;
-        'plan: for widen in [false, true] {
+        for widen in [false, true] {
             if widen {
-                if !self.repair_soft && !fallback {
+                if !self.repair_soft {
                     break;
                 }
                 // Coarse readers take in the whole footprint of every reader the copy reaches: a
-                // lens is coarse throughout or keeps the pixels on screen. So does what a
-                // fallback keeps of the frame on screen.
+                // lens is coarse throughout or keeps the pixels on screen.
                 if !whole_readers(&effects, &mut exact, size, &past) {
                     return self.repair_hold();
                 }
-                if fallback {
-                    break;
+                if !compact(&mut exact) {
+                    return off(self);
                 }
-            }
-            if !compact(&mut exact) {
-                return off(self);
             }
             crops.clear();
             let mut apron = 0;
             need = (0, 0);
             for d in crop_groups(&exact) {
-                // Readers reaching past the largest apron: the retained tiles, not a whole walk.
+                // Readers reaching past the largest apron.
                 let Some(halo) = halo_for(rect(d)) else {
-                    fallback = true;
-                    continue 'plan;
+                    return off(self);
                 };
                 let (x0, y0) = (snap(d.x0 - halo, grid.0), snap(d.y0 - halo, grid.1));
                 need = (
@@ -9267,40 +9266,25 @@ impl Gpu {
                 self.repair_soft = true;
             }
         }
-        // Outside the exact region the frame on screen shows this state: the retained tiles'
-        // frame keeps it there, and the next repair continues from that frame.
-        if fallback {
-            let Some(keep) = compact(&mut exact).then(|| kept_copies(&exact, size)).flatten() else {
-                return off(self);
-            };
-            self.keep = Some((keep, false));
-            self.repair_cur = Some(self.next_frame());
-            return Some(Repair::Tiles);
-        }
-        // Planning that took a whole repair's time leaves no room to draw.
-        if past() {
-            return self.repair_hold();
-        }
         let Some(kept) = kept_copies(&exact, size) else {
             return off(self);
         };
+        // Planning that took a whole repair's time leaves no room to draw; a GPU still on earlier
+        // frames holds the frame on screen too. Only a repair that can run waits.
+        if past() {
+            return self.repair_hold();
+        }
+        if let Some(held) = behind(self) {
+            return Some(held);
+        }
         let soft = self.repair_soft;
-        // A limit stops the crop without drawing anything: the retained tiles' moving path, which
-        // keeps the frame on screen outside the exact region grown to whole readers.
+        // A limit stops the crop without drawing anything: main's moving path, until release.
         let refused = |gpu: &mut Self, e: EngineError| {
-            gpu.keep = None;
             if e.code != ErrorCode::Limit {
-                return Some(Repair::Shown(Err(e)));
+                gpu.keep = None;
+                return Some(Err(e));
             }
-            let mut whole = exact.clone();
-            whole_readers(&effects, &mut whole, size, &|| false);
-            let Some(keep) = compact(&mut whole).then(|| kept_copies(&whole, size)).flatten() else {
-                gpu.repair_off = true;
-                return None;
-            };
-            gpu.keep = Some((keep, false));
-            gpu.repair_cur = Some(gpu.next_frame());
-            Some(Repair::Tiles)
+            off(gpu)
         };
         self.abort_pending_tile();
         self.abort_pending_whole();
@@ -9330,7 +9314,7 @@ impl Gpu {
         self.repair_gesture = true;
         self.begin_frame_timestamp();
         // The rest of the frame is the one on screen, copied as it's presented.
-        self.keep = Some((kept, true));
+        self.keep = Some(kept);
         let (mut stats, mut reduced) = (DrawStats::default(), 0);
         for &(d, x0, y0) in &crops {
             let crop = Frame {
@@ -9405,13 +9389,13 @@ impl Gpu {
         let result = self.finish_frame(dst, stats, t0, submits0, None);
         if result.is_ok() {
             self.cur = Some(dst);
-            self.repair_cur = Some(dst);
+            self.repair_own = Some(self.published);
             self.direct_slices = None;
             self.whole_reader_halo = false;
             self.set_cur_page(true);
             self.set_shown(generation, bg_bits, exact);
         }
-        Some(Repair::Shown(result))
+        Some(result)
     }
 
     /// Reprojects the exact source in `cur` for each moving camera. Cached stand-ins fill
@@ -10757,7 +10741,7 @@ impl Gpu {
         }
         self.keep = None;
         if !moving {
-            (self.repair_behind, self.repair_off, self.repair_cur) = (0, false, None);
+            (self.repair_behind, self.repair_off, self.repair_own) = (0, false, None);
         }
         // A gesture that repaired ends: its coarse choice ends with it, its estimate decays
         // toward the default (or starts over, so a coarse gesture leaves the next one free to
@@ -11070,13 +11054,12 @@ impl Gpu {
         mut pending_encoder: Option<wgpu::CommandEncoder>,
     ) -> Result<DrawStats> {
         let t1 = now();
-        // Outside `keep` the frame on screen shows this state: a frame drawn only inside it, or
-        // not exact, takes those pixels from it, so nothing there changes until an exact frame
-        // replaces it, whichever way this one was drawn (`repair_edit`). It holds for this frame
-        // only: later edits may change what's outside.
-        if let (Some((keep, partial)), Some(cur)) = (self.keep.take(), self.cur)
+        self.published += 1;
+        // In `keep` the frame on screen shows this state, and a repair drew only outside it:
+        // those pixels come from it (`repair_edit`). It holds for this frame only: later edits
+        // may change what's there.
+        if let (Some(keep), Some(cur)) = (self.keep.take(), self.cur)
             && cur != frame
-            && (partial || !stats.exact)
         {
             let encoder =
                 pending_encoder.get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));

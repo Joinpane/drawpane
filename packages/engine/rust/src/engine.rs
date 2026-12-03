@@ -1905,19 +1905,13 @@ impl Engine {
         } else {
             None
         };
-        let refused = match repair {
-            Some(crate::gpu::Repair::Shown(result)) => {
-                if result.as_ref().is_ok_and(|stats| stats.presented) {
-                    self.drag_frame_presented(view);
-                }
-                return result;
+        if let Some(result) = repair {
+            if result.as_ref().is_ok_and(|stats| stats.presented) {
+                self.drag_frame_presented(view);
             }
-            Some(crate::gpu::Repair::Tiles) => true,
-            None => false,
-        };
-        // A crop a limit stopped keeps to the retained tiles: a whole walk would need more still.
-        let simple_reader_drag = !refused
-            && options.moving
+            return result;
+        }
+        let simple_reader_drag = options.moving
             && drag.as_ref().is_some_and(|d| d.split.is_none())
             && self.store.nodes.len() <= REPAIR_RECORDS;
         let composite_only = options.budget_ms < 0.0;
