@@ -127,6 +127,12 @@ pub struct Dragging {
     view: Option<Affine>,
 }
 
+/// Records at most on a page whose edits during a gesture are drawn with settled readers
+/// (`Gpu::repair_edit`; when a repair isn't simple and safe, the gesture keeps to the moving
+/// path): each frame walks them all. Denser pages keep their retained tiles while moving.
+#[cfg(feature = "gpu-common")]
+const REPAIR_RECORDS: usize = 512;
+
 /// A drag as a frame needs it: which, its moves, its split, and where the selection is now and
 /// was when it began (page units).
 #[derive(Clone, Debug)]
@@ -423,7 +429,7 @@ impl Engine {
     /// every reader they reach, transitively (`Store::dirty`). A fresh list drops them all, and
     /// the last frame with them: it shows a page that's gone.
     fn invalidate_tiles(&mut self, changes: &[Dirty], full: bool, drag_parts: bool) {
-        self.invalidate_tiles_at(changes, full, drag_parts, None, false);
+        self.invalidate_tiles_at(changes, full, drag_parts, None, false, None);
     }
 
     /// `refine`: an image has another resolution now, not other content (a sharper level
@@ -436,6 +442,7 @@ impl Engine {
         drag_parts: bool,
         at: Option<&dyn Fn(f64) -> bool>,
         refine: bool,
+        precise: Option<&[Dirty]>,
     ) {
         // Another resolution of an image, or an image loaded where its placeholder was
         // (`Dirty::refine`), isn't a change: what was drawn before stands in (`TileCache::refine`).
@@ -452,6 +459,27 @@ impl Engine {
         } else {
             self.store.dirty(&strict, Affine::IDENTITY, 1.5)
         };
+        // What a repair redraws (`Gpu::repair_edit`): the precise changes, with every reader's
+        // reach worked out on the device under the camera of the frame shown (a halo in page
+        // units falls short under a non-uniform scale, and glass keeps a fixed device pad).
+        // On a page no repair runs on, everything.
+        #[cfg(feature = "gpu-common")]
+        let repair: Vec<Rect> = match self.gpu.as_ref().and_then(|g| g.shown_view()) {
+            _ if full || strict.is_empty() => Vec::new(),
+            Some(view) if self.store.nodes.len() <= REPAIR_RECORDS => {
+                let set: Vec<Dirty> =
+                    precise.map_or_else(|| strict.clone(), |p| p.iter().copied().filter(|d| !d.refine).collect());
+                let page = view.inverse();
+                self.store
+                    .dirty_on(&set, view, 1.5)
+                    .iter()
+                    .map(|r| page.transform_rect_bbox(*r))
+                    .collect()
+            }
+            _ => vec![Rect::new(-1.0e9, -1.0e9, 1.0e9, 1.0e9)],
+        };
+        #[cfg(not(feature = "gpu-common"))]
+        let _ = precise;
         // A frame no slot can hold, drawn over several frames at rest, keeps no tiles to mark:
         // where the same picture got sharper at its scale (`Gpu::direct_slices_scale`), the tiles
         // it has drawn are drawn again (`TileCache::note_sharpened`, page units; never a hole).
@@ -513,6 +541,8 @@ impl Engine {
         }
         #[cfg(feature = "gpu-common")]
         if let Some(g) = self.gpu.as_mut() {
+            // What a repair kept of the frame on screen may have changed.
+            g.keep = None;
             each(&mut g.tiles);
             g.tiles.note_sharpened(&sharpened);
             // As the cache's inexact tiles above: a sliced frame's are drawn again.
@@ -525,6 +555,8 @@ impl Engine {
                 && at.is_none_or(|select| select(last.view.as_coeffs()[0]))
             {
                 g.tiles.note_changed(&changed);
+                g.tiles.note_repair(&repair);
+                g.image_refined |= !soft.is_empty();
             }
             if full
                 || drag_parts && at.is_none_or(|select| g.last().is_some_and(|last| select(last.view.as_coeffs()[0])))
@@ -571,7 +603,14 @@ impl Engine {
             return Ok(applied);
         }
         self.generation += 1;
-        self.invalidate_tiles(&applied.changes, applied.full, applied.moved.is_none());
+        self.invalidate_tiles_at(
+            &applied.changes,
+            applied.full,
+            applied.moved.is_none(),
+            None,
+            false,
+            applied.precise.as_deref(),
+        );
         self.follow_drag(&applied);
         #[cfg(feature = "compute")]
         if let Some(gpu) = self.gpu.as_mut() {
@@ -679,7 +718,7 @@ impl Engine {
         let tile_at = |scale: f64| at(scale) || (wide_scale == Some(scale) && at(scale * 0.5));
         // A level of a size the image didn't have (or one dropped) is the same picture at another
         // resolution; one replaced at a size it had may be other content.
-        self.invalidate_tiles_at(&users, false, true, Some(&tile_at), replaced.is_none());
+        self.invalidate_tiles_at(&users, false, true, Some(&tile_at), replaced.is_none(), None);
     }
 
     /// The scales at which a view draws or keeps anything (tiles' levels, the frame shown), when
@@ -1831,10 +1870,8 @@ impl Engine {
                     background,
                     options,
                     |tile_view, crop| {
-                        let reach = Self::plan_reader_halo(store, tile_view, Some(crop), false, replay_limit, None).0;
-                        let halo = reach.ceil() as i32;
-                        let halo = halo.saturating_add(halo & 1);
-                        (reach.is_finite() && i64::from(halo) <= i64::from(store.limits.halo)).then_some(halo)
+                        let max = i32::try_from(store.limits.halo).unwrap_or(i32::MAX);
+                        Self::tile_halo(store, tile_view, crop, replay_limit, max)
                     },
                 )
             })
@@ -1844,8 +1881,39 @@ impl Engine {
             }
             return result;
         }
-        let simple_reader_drag =
-            options.moving && drag.as_ref().is_some_and(|d| d.split.is_none()) && self.store.nodes.len() <= 512;
+        // An edit while a gesture moves, at the camera the frame shown was drawn for (a drag
+        // anywhere in the tree, a resize, a group following its child): only what it changed is
+        // drawn again, with settled readers when that fits a frame (`Gpu::repair_edit`); while
+        // the GPU catches up the frame on screen stays. A drag whose picture moves exactly on its
+        // own (`split`) composites its parts instead, and dense pages keep their retained tiles.
+        let edited = self.gpu.as_ref().and_then(|g| g.shown_generation()) != Some(self.generation);
+        let repair = if editor_viewport
+            && options.moving
+            && options.budget_ms > 0.0
+            && !self.store.readers().is_empty()
+            && self.store.nodes.len() <= REPAIR_RECORDS
+            && !self.store.has_context()
+            && drag.as_ref().map_or(edited, |d| d.split.is_none())
+            && !self.uploading_in_view(view, (width, height))
+        {
+            self.gpu.as_mut().and_then(|gpu| {
+                let store = &self.store;
+                gpu.repair_edit(store, view, (width, height), self.generation, background, |crop| {
+                    Self::tile_halo(store, view, crop, replay_limit, max_apron)
+                })
+            })
+        } else {
+            None
+        };
+        if let Some(result) = repair {
+            if result.as_ref().is_ok_and(|stats| stats.presented) {
+                self.drag_frame_presented(view);
+            }
+            return result;
+        }
+        let simple_reader_drag = options.moving
+            && drag.as_ref().is_some_and(|d| d.split.is_none())
+            && self.store.nodes.len() <= REPAIR_RECORDS;
         let composite_only = options.budget_ms < 0.0;
         let reuse_moving_halo = options.moving
             && options.budget_ms > 0.0
@@ -2015,28 +2083,23 @@ impl Engine {
             && (halo_opt != Some(0) || wide_plan.is_some())
             && (options.budget_ms == 0.0 || simple_reader_drag);
         let whole_stats = if whole {
-            let mut result = gpu.render_whole(
-                &self.store,
-                &frame,
-                background,
-                self.generation,
-                options.moving,
-                prefix,
-                halo_plan.as_ref(),
-                wide_plan.as_ref(),
-            );
-            if prefix.is_some() && result.as_ref().is_err_and(|e| e.code == ErrorCode::Limit) {
-                result = gpu.render_whole(
+            // A limit with the cached prefix is tried again without it.
+            let mut prefix = prefix;
+            let result = loop {
+                let result = gpu.render_whole(
                     &self.store,
                     &frame,
                     background,
                     self.generation,
                     options.moving,
-                    None,
+                    prefix,
                     halo_plan.as_ref(),
                     wide_plan.as_ref(),
                 );
-            }
+                if prefix.take().is_none() || !result.as_ref().is_err_and(|e| e.code == ErrorCode::Limit) {
+                    break result;
+                }
+            };
             match result {
                 Ok(stats) => Some(stats),
                 Err(e) if e.code == ErrorCode::Limit && halo_opt.is_some() => None,
@@ -2109,6 +2172,16 @@ impl Engine {
             self.drag_frame_presented(view);
         }
         Ok(stats)
+    }
+
+    /// The even apron, in `view`'s device pixels, that readers painting in `crop` need, when it
+    /// is at most `max`.
+    #[cfg(feature = "gpu-common")]
+    fn tile_halo(store: &Store, view: Affine, crop: Rect, replay_limit: u32, max: i32) -> Option<i32> {
+        let reach = Self::plan_reader_halo(store, view, Some(crop), false, replay_limit, None).0;
+        let halo = reach.ceil() as i32;
+        let halo = halo.saturating_add(halo & 1);
+        (reach.is_finite() && halo <= max).then_some(halo)
     }
 
     #[cfg(feature = "gpu-common")]

@@ -45,7 +45,7 @@ use crate::shadow::{
     CanonicalShadow, ShadowMaskCache, compute_view_mask_rect, compute_view_mask_rect_bounds, reduced_dirty_rect_i64,
     scaled_shadow_sigma,
 };
-use crate::store::Store;
+use crate::store::{Effect, Store};
 use crate::tiles::{Composite, Last, Scaled, TILE, TileCache, TileKey};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -870,6 +870,124 @@ struct ScratchTile {
     height: u32,
 }
 
+/// A drag repair's crop starts on the frame's level grid modulo this many device pixels, as a
+/// tile does modulo `TILE`: the even phase glass rims want, and the phase of every blur pyramid
+/// step up to it (`Gpu::repair_edit`).
+const REPAIR_ALIGN: i64 = 64;
+/// Main-thread milliseconds an exact repair, or the exact whole frame drawn in its place, may
+/// take in one call, leaving the rest of a 60 Hz frame to the editor and the browser. Past it
+/// the gesture's repairs draw readers coarsely (`Gpu::repair_edit`).
+const REPAIR_FRAME_MS: f64 = 8.0;
+const REPAIR_BASE_MS: f64 = 1.0;
+/// What one GPU pass of an exact repair takes on the main thread until repairs measure it:
+/// twice a T4's (0.03 ms).
+const REPAIR_MS_PER_PASS: f64 = 0.06;
+
+/// Boxes a repair's exact region keeps at most: past them (`compact`), the gesture keeps to the
+/// moving path until release.
+const REPAIR_KEPT: usize = 32;
+/// Copies from the frame on screen one repaired frame takes at most (`kept_copies`): past them,
+/// the gesture keeps to the moving path until release.
+const REPAIR_COPIES: usize = 64;
+/// Crops one repair draws at most: their boxes group the exact region's (`crop_groups`).
+const REPAIR_CROPS: usize = 8;
+
+fn area(r: IRect) -> i64 {
+    i64::from(r.x1 - r.x0) * i64::from(r.y1 - r.y0)
+}
+
+/// Merges the boxes in `list` that meet until none do.
+fn merge_meeting(list: &mut Vec<IRect>) {
+    let mut i = 0;
+    while i < list.len() {
+        match (i + 1..list.len()).find(|&j| list[i].meets(list[j])) {
+            Some(j) => {
+                let b = list.swap_remove(j);
+                list[i] = list[i].union(b);
+                i = 0;
+            }
+            None => i += 1,
+        }
+    }
+}
+
+/// `exact` grown until no backdrop reader in `effects` is cut by it: each reader it meets is
+/// taken in whole, a box of its own (a box round it and what it met could take in glass nothing
+/// reached), so a reader drawn coarsely is drawn so throughout or keeps the pixels on screen. A
+/// pass over the list each time it grows: a chain of readers stays fast. False once `past` says
+/// planning is out of time.
+fn whole_readers(effects: &[Effect], exact: &mut Vec<IRect>, size: (u32, u32), past: &dyn Fn() -> bool) -> bool {
+    loop {
+        if past() {
+            return false;
+        }
+        let mut grown = false;
+        for f in effects.iter().filter(|f| f.reader) {
+            // Inclusive, as the device box it meets: on whole pixels, `around` changes nothing.
+            let r = IRect::around(f.rect);
+            if exact.iter().any(|d| r.meets(*d)) {
+                let r = r.clamp(size.0 as i32, size.1 as i32);
+                if !r.is_empty() && !exact.iter().any(|d| d.contains_rect(r)) {
+                    exact.push(r);
+                    grown = true;
+                }
+            }
+        }
+        if !grown {
+            return true;
+        }
+    }
+}
+
+/// Merges boxes of `exact` two at a time where the box round both adds no pixels. False if more
+/// than `REPAIR_KEPT` are left.
+fn compact(exact: &mut Vec<IRect>) -> bool {
+    'merge: loop {
+        for i in 0..exact.len() {
+            for j in i + 1..exact.len() {
+                let (a, b) = (exact[i], exact[j]);
+                let both = a.intersect(b);
+                if area(a.union(b)) <= area(a) + area(b) - if both.is_empty() { 0 } else { area(both) } {
+                    let b = exact.swap_remove(j);
+                    exact[i] = exact[i].union(b);
+                    continue 'merge;
+                }
+            }
+        }
+        return exact.len() <= REPAIR_KEPT;
+    }
+}
+
+/// The boxes of a `size` frame outside `exact`, which a repaired frame takes from the frame on
+/// screen (`finish_frame`, `IRect::outside`). None past `REPAIR_COPIES` of them.
+fn kept_copies(exact: &[IRect], size: (u32, u32)) -> Option<Vec<IRect>> {
+    let out = IRect::outside(exact, size.0 as i32, size.1 as i32);
+    (out.len() <= REPAIR_COPIES).then_some(out)
+}
+
+/// The boxes a repair's crops draw: round the exact region's boxes, merged where they meet and,
+/// past `REPAIR_CROPS`, the two whose union is smallest. They only group the drawing: what's
+/// copied back outside the exact region is the frame on screen again (`finish_frame`).
+fn crop_groups(exact: &[IRect]) -> Vec<IRect> {
+    let mut groups = exact.to_vec();
+    merge_meeting(&mut groups);
+    while groups.len() > REPAIR_CROPS {
+        let (mut pick, mut least) = ((0, 1), i64::MAX);
+        for i in 0..groups.len() {
+            for j in i + 1..groups.len() {
+                let a = area(groups[i].union(groups[j]));
+                if a < least {
+                    (pick, least) = ((i, j), a);
+                }
+            }
+        }
+        let b = groups.swap_remove(pick.1);
+        groups[pick.0] = groups[pick.0].union(b);
+        merge_meeting(&mut groups);
+    }
+    groups
+}
+
 struct MotionPrefix {
     texture: wgpu::Texture,
     view: Affine,
@@ -1279,6 +1397,9 @@ impl ProgressiveHaloPatch {
 const FAR_HALO_SCRATCH_SLOT: usize = 2;
 const MID_HALO_SCRATCH_SLOT: usize = 3;
 const EDGE_STRIP_SCRATCH_SLOT: usize = 4;
+/// Drag repairs' crops (`Gpu::repair_edit`): rest tiles in slot 1 don't replace an ordinary one
+/// between gestures.
+const REPAIR_SCRATCH_SLOT: usize = 5;
 const SOFTWARE_FILTER_PIXELS: usize = 512 * 1024;
 const HARDWARE_HALO_RENDER_MAX_SIDE: u32 = 4096;
 const HARDWARE_HALO_RENDER_MAX_PIXELS: usize = 12_000_000;
@@ -1859,6 +1980,32 @@ pub struct Gpu {
     input_view: Option<([u64; 6], (u32, u32))>,
     /// The camera and size of the retained-source composite on screen.
     retained_camera_view: Option<Last>,
+    /// An image shown changed resolution since the frame shown was drawn, which
+    /// `TileCache::changed` doesn't hold: a drag can't repair that frame (`repair_edit`).
+    pub image_refined: bool,
+    /// Main-thread milliseconds an exact repair took per GPU pass it replayed, lately.
+    repair_ms_per_pass: f64,
+    /// This gesture's repairs draw readers coarsely: one went past `REPAIR_FRAME_MS`, and
+    /// switching back and forth would read as flicker.
+    repair_soft: bool,
+    /// A repair ran in this gesture (`Gpu::repair_edit`).
+    repair_gesture: bool,
+    /// Calls in a row a repair held the frame on screen while the GPU was behind: none since a
+    /// frame of the current state was shown, since release.
+    repair_behind: u8,
+    /// The boxes of the frame a repair draws where it can't differ from the one on screen
+    /// (`cur`), which shows this state there: the repair drew only inside the rest, so these are
+    /// taken from it as it's presented (`finish_frame`). Set by `repair_edit` for this call; the
+    /// next present, call or edit forgets it.
+    pub(crate) keep: Option<Vec<IRect>>,
+    /// This gesture left the repair for main's moving path until release, so quality doesn't
+    /// switch back and forth.
+    repair_off: bool,
+    /// Frames presented (`finish_frame`), whichever way they were drawn.
+    published: u64,
+    /// The presentation this gesture's repair last composed itself: a repair over an inexact
+    /// frame continues only while that is the one on screen.
+    repair_own: Option<u64>,
     /// Tiles a held retained camera already refused because no slot could hold the
     /// drawn tile or its bake hit a limit, so the hold skips them for the tiles
     /// behind them and never retries one. Keyed by the camera, size and generation
@@ -1900,7 +2047,7 @@ pub struct Gpu {
     /// non-reader and coarse tiles, slot 1 caches the haloed (`TILE + 2 * halo`) or whole-frame target,
     /// slots 2 and 3 cache the far and mid reader-halo replay targets separately to avoid thrashing,
     /// and slot 4 holds transient fractional clip edge strips (destroyed right after the frame).
-    scratches: [Option<ScratchTile>; 5],
+    scratches: [Option<ScratchTile>; 6],
     halo_reader_planes: [[Option<PlainTex>; 3]; 2],
     halo_prefix_pool: Vec<HaloPatch>,
     active_scratch: usize,
@@ -2384,6 +2531,7 @@ fn analyze_open_clips_inner(
     }
 }
 
+#[inline(never)]
 fn copy_rect(
     encoder: &mut wgpu::CommandEncoder,
     src: &wgpu::Texture,
@@ -2832,6 +2980,15 @@ impl Gpu {
             last_input_ms: 0.0,
             input_view: None,
             retained_camera_view: None,
+            image_refined: false,
+            repair_ms_per_pass: REPAIR_MS_PER_PASS,
+            repair_soft: false,
+            repair_gesture: false,
+            repair_behind: 0,
+            keep: None,
+            repair_off: false,
+            published: 0,
+            repair_own: None,
             retained_refused: HashSet::new(),
             retained_refused_at: None,
             retained_halo_refused: HashSet::new(),
@@ -2851,7 +3008,7 @@ impl Gpu {
             tiles: TileCache::new(TILE, 0),
             pages: Vec::new(),
             page_side: crate::tiles::DEFAULT_PAGE_SIDE.min(device_limits.max_texture_dimension_2d),
-            scratches: [None, None, None, None, None],
+            scratches: [None, None, None, None, None, None],
             halo_reader_planes: [[None, None, None], [None, None, None]],
             halo_prefix_pool: Vec::new(),
             active_scratch: 0,
@@ -3175,7 +3332,12 @@ impl Gpu {
                 if let Some(t) = self.readers.halo_border_src.take() {
                     self.readers.retire(t.texture);
                 }
-                for slot in [FAR_HALO_SCRATCH_SLOT, MID_HALO_SCRATCH_SLOT, EDGE_STRIP_SCRATCH_SLOT] {
+                for slot in [
+                    FAR_HALO_SCRATCH_SLOT,
+                    MID_HALO_SCRATCH_SLOT,
+                    EDGE_STRIP_SCRATCH_SLOT,
+                    REPAIR_SCRATCH_SLOT,
+                ] {
                     if (self.active.is_none() || self.active_scratch != slot)
                         && let Some(old) = self.scratches[slot].take()
                     {
@@ -5480,6 +5642,11 @@ impl Gpu {
         } else {
             usize::from(!(width == TILE && height == TILE))
         };
+        self.ensure_scratch_in(slot, width, height)
+    }
+
+    /// The scratch render target of `slot`, `width` × `height`, made active.
+    fn ensure_scratch_in(&mut self, slot: usize, width: u32, height: u32) -> Result<()> {
         if self.scratches[slot]
             .as_ref()
             .is_some_and(|s| s.width == width && s.height == height)
@@ -5493,12 +5660,15 @@ impl Gpu {
                 "render target ({width} × {height} px) exceeds device texture limit ({max_tex} px)"
             )));
         }
-        let freed = self.scratches[slot]
-            .as_ref()
-            .map_or(0, |s| (s.width as usize) * (s.height as usize) * 4 * 2);
+        // What the slot holds now: trimming below can release it first, and it is credited once.
+        let held = |gpu: &Self| {
+            gpu.scratches[slot]
+                .as_ref()
+                .map_or(0, |s| (s.width as usize) * (s.height as usize) * 4 * 2)
+        };
         let bytes = (width as usize) * (height as usize) * 4 * 2;
         for step in 0..=self.scratches.len() {
-            if self.reserve(bytes, freed, "the scratch tile").is_ok() {
+            if self.reserve(bytes, held(self), "the scratch tile").is_ok() {
                 break;
             }
             if step == 0 {
@@ -5510,6 +5680,7 @@ impl Gpu {
                 old.texture.destroy();
             }
         }
+        let freed = held(self);
         self.reserve(bytes, freed, "the scratch tile")?;
         if let Some(old) = self.scratches[slot].take() {
             old.texture.destroy();
@@ -8855,6 +9026,373 @@ impl Gpu {
         Ok(stats)
     }
 
+    /// The generation the frame shown was drawn at, if one was.
+    pub fn shown_generation(&self) -> Option<u64> {
+        self.shown.map(|s| s.0)
+    }
+
+    /// The bytes booked for frames, tiles, scratch targets and caches: part of what the
+    /// `gpu_bytes` limit counts (`reserve` adds readers' working textures and read-backs).
+    pub fn booked_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// A repair that can run waits for the GPU: the canvas keeps showing `cur`, and what changed
+    /// waits in the ledger, repaired in one go for the latest state next call. A repair held for
+    /// frames can't draw exact readers in time: the gesture's repairs draw them coarsely. The
+    /// count starts over once a frame of the current state is shown (`set_shown`) and at release.
+    fn repair_hold(&mut self) -> Option<Result<DrawStats>> {
+        self.repair_behind = self.repair_behind.saturating_add(1);
+        self.repair_soft |= self.repair_behind > 2;
+        Some(Ok(DrawStats {
+            presented: true,
+            standin: true,
+            plan: 1,
+            pending: 1,
+            in_progress: true,
+            ..DrawStats::default()
+        }))
+    }
+
+    /// The camera the frame shown was drawn under (not a retained camera's), if one was.
+    pub fn shown_view(&self) -> Option<Affine> {
+        self.last.map(|l| l.view)
+    }
+
+    /// Repairs the frame shown after an edit during a gesture (drag plan, section 1). That frame
+    /// is current at this camera outside what changed since it was drawn, which
+    /// `TileCache::repair` holds box by box, grown to the readers it reaches: the exact region.
+    /// Only those device pixels are drawn again, in crops laid out like tiles round groups of its
+    /// boxes: their origins on the frame's level grid modulo `REPAIR_ALIGN` (so pyramids keep
+    /// the phase a whole frame and its tiles use), an apron of the readers' reach (`halo_for`)
+    /// on every side. The crops are copied into the next frame and everything outside the exact
+    /// region comes from the frame on screen as it's presented (`keep`), so pixels outside the
+    /// changes stay the ones on screen however the crops are grouped. With settled readers when
+    /// the frame shown is exact and the repair fits `REPAIR_FRAME_MS`, and the result is exact.
+    /// Else the gesture's repairs draw readers coarsely, taking in the whole of every reader they
+    /// reach, and nothing is marked exact until the rest pipeline draws it so.
+    ///
+    /// A repair runs only when that is simple and safe, decided before anything waits: from an
+    /// exact frame on screen, or the presentation this gesture's repair composed itself, still on
+    /// screen (counted per presentation, not per frame slot, which comes round again), and with
+    /// the changes kept apart in `REPAIR_KEPT` boxes and `REPAIR_COPIES` copies. Else the gesture
+    /// keeps to main's moving path until release (None), so its quality never switches back and
+    /// forth: so does a camera or size change, a frame on screen that can't be proved current, a
+    /// limit that stops the crop, or readers reaching past the largest apron (the retained tiles
+    /// would show what changed late), and so does planning that runs out of a repair's time
+    /// before it has decided. Only a repair that passed every check waits, and only for the GPU:
+    /// while it is still drawing earlier frames, the frame on screen stays and what changed waits
+    /// for the next call. Some when a frame was presented: the repaired one, the one shown
+    /// unchanged, or the one on screen again while held.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repair_edit(
+        &mut self,
+        store: &Store,
+        view: Affine,
+        size: (u32, u32),
+        generation: u64,
+        background: [f32; 4],
+        halo_for: impl Fn(Rect) -> Option<i32>,
+    ) -> Option<Result<DrawStats>> {
+        // A gesture that left the repair keeps to main's moving path until release.
+        if self.repair_off {
+            return None;
+        }
+        let (cur, last) = (self.cur?, self.last?);
+        let off = |gpu: &mut Self| {
+            gpu.repair_off = true;
+            gpu.keep = None;
+            None
+        };
+        // Whether a repair can run is decided before anything waits. The frame on screen must be
+        // proved current at this camera and size outside what changed: an exact frame (no
+        // stand-ins, no pending tiles, no coarse readers), or the one this gesture's repair
+        // composed itself, still on screen. What changed is kept box by box, in `REPAIR_KEPT`
+        // boxes and `REPAIR_COPIES` copies. Else the gesture keeps to the moving path.
+        let bg_bits = background.map(f32::to_bits);
+        let Some(shown) = self.shown.filter(|s| {
+            last.view == view
+                && last.size == size
+                && self.retained_camera_view.is_none()
+                && self.screen.standin.is_none()
+                && s.1 == bg_bits
+                && self.reader_halo.is_none()
+                && !self.image_refined
+                && store.provisional_shown().is_none()
+                && self.pending_images.keys().next().is_none()
+                && (s.2 || self.repair_own == Some(self.published))
+        }) else {
+            return off(self);
+        };
+        let Some(changed) = self.tiles.repair() else {
+            return off(self);
+        };
+        if changed.is_empty() && shown.0 != generation {
+            return off(self);
+        }
+        // The exact region: where this frame may differ from the one on screen, box by box (never
+        // a box round several, which could take in glass no change reached). Crops draw boxes
+        // round them; outside them the frame on screen is copied back as it's presented.
+        let device = |r: Rect| IRect::around(r).clamp(size.0 as i32, size.1 as i32);
+        let mut exact: Vec<IRect> = Vec::new();
+        for r in changed {
+            let d = device(view.transform_rect_bbox(*r).inflate(2.0, 2.0));
+            if !d.is_empty() {
+                exact.push(d);
+            }
+        }
+        if !compact(&mut exact) || kept_copies(&exact, size).is_none() {
+            return off(self);
+        }
+        let (t0, submits0) = (now(), self.submits);
+        let behind = |gpu: &mut Self| {
+            // On WebGL2 `check` polls, so the GPU's progress is current.
+            if let Err(e) = gpu.check() {
+                return Some(Err(e));
+            }
+            // The canvas keeps showing `cur`: presenting it again would only queue another full
+            // blit behind the work being waited for.
+            if gpu.gpu_behind(1) { gpu.repair_hold() } else { None }
+        };
+        if exact.is_empty() {
+            if let Some(held) = behind(self) {
+                return Some(held);
+            }
+            // Nothing changed in view: the frame shown is this state's.
+            let stats = DrawStats {
+                exact: shown.2,
+                standin: !shown.2,
+                plan: 3,
+                ..DrawStats::default()
+            };
+            let result = self.finish_frame(cur, stats, t0, submits0, None);
+            if result.is_ok() {
+                self.set_shown(generation, bg_bits, shown.2);
+                self.repair_own = Some(self.published);
+            }
+            return Some(result);
+        }
+        let rect = |d: IRect| Rect::new(f64::from(d.x0), f64::from(d.y0), f64::from(d.x1), f64::from(d.y1));
+        let cost = |gpu: &Self, passes: u32| REPAIR_BASE_MS + gpu.repair_ms_per_pass * f64::from(passes);
+        let (_, grid) = crate::tiles::Level::of(view)?;
+        let snap = |v: i32, g: i64| v - (i64::from(v) - g).rem_euclid(REPAIR_ALIGN) as i32;
+        let step = REPAIR_ALIGN as u32;
+        // The crops share their slot's scratch target: a new size reallocates it and the readers'
+        // targets, a GPU stall on WebGL2. One grows by a quarter at a time, up to the padded view,
+        // and shrinks only once it is past twice what's needed.
+        let last = self.scratches[REPAIR_SCRATCH_SLOT]
+            .as_ref()
+            .map_or((0, 0), |s| (s.width, s.height));
+        let max_tex = self.max_texture_2d;
+        let fit = |need: u32, last: u32, side: u32, halo: i32| {
+            let cap = (side + 2 * halo as u32).next_multiple_of(step) + step;
+            if last >= need && last <= need.saturating_mul(2) && last <= cap {
+                last
+            } else {
+                (need + need / 4).next_multiple_of(step).min(cap).min(max_tex).max(need)
+            }
+        };
+        // What's drawn, worked out once: pricing and widening go over the list. Planning has a
+        // repair's time, checked inside every loop that can run long; out of it, before it has
+        // decided, the gesture keeps to the moving path (main never waits for it either).
+        let planned = now();
+        let past = || now() - planned > REPAIR_FRAME_MS;
+        let Some(effects) = store.effects(view, &past) else {
+            return off(self);
+        };
+        let meets = |a: Rect, b: Rect| a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
+        let priced = |r: Rect| {
+            effects
+                .iter()
+                .filter(|f| meets(f.rect, r))
+                .fold((0, false), |(n, g), f| (n + f.passes, g || f.generic))
+        };
+        // A crop for each group of the exact region's boxes, at its origin on the level grid with
+        // an apron of the readers' reach; they share one scratch size.
+        let mut crops: Vec<(IRect, i32, i32)> = Vec::new();
+        let (mut passes, mut generic, mut need, mut cw, mut ch) = (0, false, (0, 0), 0, 0);
+        for widen in [false, true] {
+            if widen {
+                if !self.repair_soft {
+                    break;
+                }
+                // Coarse readers take in the whole footprint of every reader the copy reaches: a
+                // lens is coarse throughout or keeps the pixels on screen.
+                if !whole_readers(&effects, &mut exact, size, &past) {
+                    return off(self);
+                }
+                if !compact(&mut exact) {
+                    return off(self);
+                }
+            }
+            crops.clear();
+            let mut apron = 0;
+            need = (0, 0);
+            for d in crop_groups(&exact) {
+                // Readers reaching past the largest apron.
+                let Some(halo) = halo_for(rect(d)) else {
+                    return off(self);
+                };
+                let (x0, y0) = (snap(d.x0 - halo, grid.0), snap(d.y0 - halo, grid.1));
+                need = (
+                    need.0.max((d.x1 + halo - x0) as u32),
+                    need.1.max((d.y1 + halo - y0) as u32),
+                );
+                apron = apron.max(halo);
+                crops.push((d, x0, y0));
+            }
+            (cw, ch) = (fit(need.0, last.0, size.0, apron), fit(need.1, last.1, size.1, apron));
+            // Priced over what the walks replay: each whole crop, spare room included.
+            (passes, generic) = (0, false);
+            for &(_, x0, y0) in &crops {
+                let (p, q) = priced(Rect::new(
+                    f64::from(x0),
+                    f64::from(y0),
+                    f64::from(x0) + f64::from(cw),
+                    f64::from(y0) + f64::from(ch),
+                ));
+                (passes, generic) = (passes + p, generic || q);
+            }
+            if self.repair_soft {
+                continue;
+            }
+            // A crop over an inexact frame (this gesture's own) can't be exact.
+            if !shown.2 || cost(self, passes) > REPAIR_FRAME_MS {
+                self.repair_soft = true;
+            }
+        }
+        let Some(kept) = kept_copies(&exact, size) else {
+            return off(self);
+        };
+        // Planning that took a whole repair's time leaves no room to draw. A GPU still on earlier
+        // frames holds the frame on screen: only a repair that passed every check waits.
+        if past() {
+            return off(self);
+        }
+        if let Some(held) = behind(self) {
+            return Some(held);
+        }
+        let soft = self.repair_soft;
+        // A limit stops the crop without drawing anything: main's moving path, until release.
+        let refused = |gpu: &mut Self, e: EngineError| {
+            if e.code != ErrorCode::Limit {
+                gpu.keep = None;
+                return Some(Err(e));
+            }
+            off(gpu)
+        };
+        self.abort_pending_tile();
+        self.abort_pending_whole();
+        self.pass_budget = None;
+        #[cfg(feature = "compute")]
+        {
+            self.pending_compute = None;
+            self.last_compute_used = false;
+            self.gates_off_screen();
+        }
+        // Into the other frame, over a copy of `cur`: writing `cur` itself right after its
+        // presentation measured slower on a T4 (WebGL2 present interval p95 18 -> 25-33 ms).
+        let dst = self.next_frame();
+        let mut ready = self
+            .ensure_frame(dst, size.0, size.1)
+            .and_then(|()| self.ensure_scratch_in(REPAIR_SCRATCH_SLOT, cw, ch));
+        if ready.as_ref().is_err_and(|e| e.code == ErrorCode::Limit) && (cw, ch) != need {
+            // The spare room doesn't fit the memory budget: the crop alone may.
+            (cw, ch) = need;
+            ready = self
+                .ensure_frame(dst, size.0, size.1)
+                .and_then(|()| self.ensure_scratch_in(REPAIR_SCRATCH_SLOT, cw, ch));
+        }
+        if let Err(e) = ready {
+            return refused(self, e);
+        }
+        self.repair_gesture = true;
+        self.begin_frame_timestamp();
+        // The rest of the frame is the one on screen, copied as it's presented.
+        self.keep = Some(kept);
+        let (mut stats, mut reduced) = (DrawStats::default(), 0);
+        for &(d, x0, y0) in &crops {
+            let crop = Frame {
+                width: cw as u16,
+                height: ch as u16,
+                view: Affine::translate((-f64::from(x0), -f64::from(y0))) * view,
+                detail: false,
+                area: IRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: cw as i32,
+                    y1: ch as i32,
+                },
+            };
+            let at = now();
+            self.masks.begin_frame();
+            self.blur.begin_frame();
+            self.shadow.begin_frame();
+            self.atlas.at = (0, 0, 0);
+            self.scene.reset_and_resize(crop.width, crop.height);
+            self.readers.begin_frame();
+            self.bump_backdrop_gen();
+            let (sx, sy) = (d.x0 - x0, d.y0 - y0);
+            let (dw, dh) = d.size();
+            // Only the group's box is copied back (outside the exact region the frame on screen goes
+            // over it again): glass draws no further, and lenses wholly in the apron are skipped,
+            // unless a generic read in the crop could sample glass output there.
+            let glass_area = (!generic).then_some(IRect {
+                x0: sx,
+                y0: sy,
+                x1: sx + dw as i32,
+                y1: sy + dh as i32,
+            });
+            self.begin_active(None, None, glass_area, (sx, sy), crop.view, cw, ch, background, soft);
+            // Glass masks are packed and rasterized together, as tiles and whole frames do.
+            if !soft && let Err(e) = self.prepare_glass_masks(store, &crop) {
+                self.discard_draw();
+                return refused(self, e);
+            }
+            let mut verbs = store.limits.frame_verbs;
+            let drawn = match exec::draw_split(store, self, &crop, &store.limits, &mut verbs, &Split::all(), soft) {
+                Ok(drawn) => drawn,
+                Err(e) => {
+                    self.discard_draw();
+                    return refused(self, e);
+                }
+            };
+            let copy = (false, dst, (sx as u32, sy as u32), (d.x0 as u32, d.y0 as u32, dw, dh));
+            // It discards the draw when it fails: `cur` stays, and nothing is marked exact.
+            let active = match self.finish_scratch_to_frame(Some(copy), 3, None) {
+                Ok(active) => active,
+                Err(e) => return refused(self, e),
+            };
+            stats.add(&drawn);
+            reduced += active.total_reduced;
+            active.record_into(&mut stats, now() - at);
+        }
+        // Exact only over an exact frame, with settled readers and nothing reduced.
+        let exact = shown.2 && !soft && stats.exact() && reduced == 0;
+        let ms = now() - t0;
+        if !soft && passes >= 8 {
+            // One slow call (a GC pause, a driver stall) moves the estimate by half at most.
+            let per_pass = ((ms - REPAIR_BASE_MS).max(0.0) / f64::from(passes)).min(3.0 * self.repair_ms_per_pass);
+            self.repair_ms_per_pass = (0.75 * self.repair_ms_per_pass + 0.25 * per_pass).clamp(0.01, 5.0);
+        }
+        stats.exact = exact;
+        stats.standin = !exact;
+        stats.direct = true;
+        stats.plan = 2;
+        stats.held = self.tiles.len() as u32;
+        stats.evicted = self.tiles.stats.evicted;
+        let result = self.finish_frame(dst, stats, t0, submits0, None);
+        if result.is_ok() {
+            self.cur = Some(dst);
+            self.repair_own = Some(self.published);
+            self.direct_slices = None;
+            self.whole_reader_halo = false;
+            self.set_cur_page(true);
+            self.set_shown(generation, bg_bits, exact);
+        }
+        Some(result)
+    }
+
     /// Reprojects the exact source in `cur` for each moving camera. Cached stand-ins fill
     /// exposures beneath it while budgeted cold work tries to improve coverage.
     #[allow(clippy::too_many_arguments)]
@@ -10196,6 +10734,26 @@ impl Gpu {
             self.last_input_ms = now();
             self.input_view = Some(at);
         }
+        self.keep = None;
+        if !moving {
+            (self.repair_behind, self.repair_off, self.repair_own) = (0, false, None);
+        }
+        // A gesture that repaired ends: its coarse choice ends with it, its estimate decays
+        // toward the default (or starts over, so a coarse gesture leaves the next one free to
+        // measure), and a crop's scratch target past a megapixel goes.
+        if !moving && (self.repair_soft || self.repair_gesture) {
+            self.repair_ms_per_pass = if self.repair_soft {
+                REPAIR_MS_PER_PASS
+            } else {
+                0.5 * (self.repair_ms_per_pass + REPAIR_MS_PER_PASS)
+            };
+            (self.repair_soft, self.repair_gesture) = (false, false);
+            if let Some(old) = self.scratches[REPAIR_SCRATCH_SLOT].take_if(|s| s.width * s.height > 1 << 20) {
+                self.bytes -= Self::frame_bytes(old.width, old.height) * 2;
+                old.texture.destroy();
+                self.readers.clear_frame_targets();
+            }
+        }
     }
 
     /// Whether the camera has been still long enough to draw the overview's refined tiles again.
@@ -10214,7 +10772,9 @@ impl Gpu {
 
     fn set_shown(&mut self, generation: u64, background: [u32; 4], exact: bool) {
         self.shown = Some((generation, background, exact));
+        self.repair_behind = 0;
         self.retained_camera_view = None;
+        self.image_refined = false;
         self.tiles.frame_drawn();
     }
 
@@ -10486,9 +11046,24 @@ impl Gpu {
         mut stats: DrawStats,
         t0: f64,
         submits0: u32,
-        pending_encoder: Option<wgpu::CommandEncoder>,
+        mut pending_encoder: Option<wgpu::CommandEncoder>,
     ) -> Result<DrawStats> {
         let t1 = now();
+        self.published += 1;
+        // In `keep` the frame on screen shows this state, and a repair drew only outside it:
+        // those pixels come from it (`repair_edit`). It holds for this frame only: later edits
+        // may change what's there.
+        if let (Some(keep), Some(cur)) = (self.keep.take(), self.cur)
+            && cur != frame
+        {
+            let encoder =
+                pending_encoder.get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
+            let (src, dst) = (&self.frames[cur].texture, &self.frames[frame].texture);
+            for k in keep {
+                let at = (k.x0 as u32, k.y0 as u32);
+                copy_rect(encoder, src, dst, at, at, k.size());
+            }
+        }
         self.check()?;
         self.configure_surface(frame)?;
         // What was shown stays recorded until this frame replaces it (issue #355).

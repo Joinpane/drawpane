@@ -74,6 +74,9 @@ pub struct GlyphInstance {
 pub struct CompactPath {
     verbs: Vec<u8>,
     coords: Vec<f32>,
+    /// Its control points' bounds (x0, y0, x1, y1), worked out once as it's built: planning and
+    /// culling ask for them every frame, and a path can have hundreds of thousands of points.
+    bounds: [f32; 4],
 }
 
 impl CompactPath {
@@ -82,6 +85,7 @@ impl CompactPath {
         let mut out = Self {
             verbs: Vec::with_capacity(p.elements().len()),
             coords: Vec::new(),
+            bounds: [0.0; 4],
         };
         let push = |pt: vello_common::kurbo::Point, c: &mut Vec<f32>| {
             c.push(pt.x as f32);
@@ -113,6 +117,17 @@ impl CompactPath {
         }
         out.verbs.shrink_to_fit();
         out.coords.shrink_to_fit();
+        let mut it = out.coords.as_chunks::<2>().0.iter();
+        if let Some(&[x, y]) = it.next() {
+            let (mut x0, mut y0, mut x1, mut y1) = (x, y, x, y);
+            for xy in it {
+                x0 = x0.min(xy[0]);
+                y0 = y0.min(xy[1]);
+                x1 = x1.max(xy[0]);
+                y1 = y1.max(xy[1]);
+            }
+            out.bounds = [x0, y0, x1, y1];
+        }
         out
     }
 
@@ -205,17 +220,8 @@ impl CompactPath {
 
     /// The bounds of its control points (they hold the curve).
     pub fn bounds(&self) -> Option<Rect> {
-        let mut it = self.coords.as_chunks::<2>().0.iter();
-        let first = it.next()?;
-        let (mut x0, mut y0) = (first[0], first[1]);
-        let (mut x1, mut y1) = (x0, y0);
-        for xy in it {
-            x0 = x0.min(xy[0]);
-            y0 = y0.min(xy[1]);
-            x1 = x1.max(xy[0]);
-            y1 = y1.max(xy[1]);
-        }
-        Some(Rect::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1)))
+        let [x0, y0, x1, y1] = self.bounds.map(f64::from);
+        (!self.coords.is_empty()).then(|| Rect::new(x0, y0, x1, y1))
     }
 }
 
@@ -608,6 +614,18 @@ impl Record {
             }
             _ => acc,
         })
+    }
+    /// How far past its device box its backdrop reads sample, in device pixels, at `scale`
+    /// device pixels per local unit (its largest stretch, as the reader halo planner takes), at
+    /// least: blur kernels are isotropic on the device, and glass keeps a device pad of up to
+    /// 20 px (`glass::halo_parts`), which `reads` holds unscaled.
+    pub fn device_reach(&self, scale: f64) -> Option<f64> {
+        let pad = if self.has_glass() {
+            20.0 * (1.0 - scale).max(0.0)
+        } else {
+            0.0
+        };
+        self.reads().map(|h| f64::from(h) * scale + pad)
     }
     /// Whether this record has a glass op (which writes only to output, never to backdrop).
     pub fn has_glass(&self) -> bool {

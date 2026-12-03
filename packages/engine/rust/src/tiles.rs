@@ -344,6 +344,12 @@ pub struct TileCache {
     /// goes back); if a stand-in was shown since (`base_kept`), it's laid round them (`holes`).
     /// A frame drawn forgets them (`frame_drawn`): no stale tile is ever laid in one.
     changed: Vec<Rect>,
+    /// `changed` without page-wide entries that only round differently (`Applied::precise`):
+    /// what a repair redraws on the frame shown (`Gpu::repair_edit`), box by box, never a box
+    /// round several (it could take in glass no change reached).
+    repair: Vec<Rect>,
+    /// More changed than `REPAIR_RECTS` boxes hold since the last frame was drawn.
+    repair_lost: bool,
     /// Where the same picture got sharper (page units) since the last frame was drawn: another
     /// resolution of an image, or an image loaded where its placeholder was (`note_sharpened`).
     /// Not a change, so never a hole (tiles drawn before are `TileEntry::refine` and stand in),
@@ -372,6 +378,10 @@ fn note(list: &mut Vec<Rect>, page: &[Rect]) {
         *list = all.into_iter().collect();
     }
 }
+
+/// Boxes a repair's ledger holds at most (`TileCache::note_repair`): past them, what changed is
+/// no longer known box by box, and the repair draws an exact whole frame.
+const REPAIR_RECTS: usize = 64;
 
 /// The overview's level and the tiles of it the page covers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -511,6 +521,8 @@ impl TileCache {
             bake_overview: false,
             refine_overview: false,
             changed: Vec::new(),
+            repair: Vec::new(),
+            repair_lost: false,
             sharpened: Vec::new(),
             overview_lost: 0,
             overview_refused: false,
@@ -1241,6 +1253,8 @@ impl TileCache {
     /// Not for a stand-in that keeps the frame it was warped from.
     pub fn frame_drawn(&mut self) {
         self.changed.clear();
+        self.repair.clear();
+        self.repair_lost = false;
         self.sharpened.clear();
     }
 
@@ -1248,6 +1262,35 @@ impl TileCache {
     /// drawn over several frames, which draws its tiles there again (`sharpened_on`).
     pub fn note_sharpened(&mut self, page: &[Rect]) {
         note(&mut self.sharpened, page);
+    }
+
+    /// What a repair redraws since the last frame was drawn, in page units: each box, unless one
+    /// noted already holds it, so noting thousands of changes stays linear. Past `REPAIR_RECTS`
+    /// boxes, what changed is lost.
+    pub fn note_repair(&mut self, page: &[Rect]) {
+        for r in page.iter().filter(|r| r.is_finite()) {
+            if self.repair_lost || self.repair.iter().any(|a| a.contains_rect(*r)) {
+                continue;
+            }
+            let mut i = 0;
+            while i < self.repair.len() {
+                if r.contains_rect(self.repair[i]) {
+                    self.repair.swap_remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            self.repair.push(*r);
+            if self.repair.len() > REPAIR_RECTS {
+                self.repair_lost = true;
+                self.repair.clear();
+            }
+        }
+    }
+
+    /// None once more changed than the ledger holds (`note_repair`).
+    pub fn repair(&self) -> Option<&[Rect]> {
+        (!self.repair_lost).then_some(&self.repair)
     }
 
     /// What changed since the last frame was drawn (`note_changed`), in page units.

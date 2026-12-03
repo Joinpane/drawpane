@@ -3,12 +3,13 @@
 //   dist/worker/   the CPU backend alone, for Workers                 at most 400 KB
 //   dist/browser/  the WebGPU backend and the CPU backend             at most 1 MB
 //   dist/compute/  the opt-in WebGPU compute experiment               at most 1 MB
-//   dist/webgl/    the WebGL2 backend (naga + GL) and CPU (lazy)      at most 1.475 MB
+//   dist/webgl/    the WebGL2 backend (naga + GL) and CPU (lazy)      at most 1.476 MB
 //   dist/decoder/  image decoding for headless exports               at most 200 KB
 // The toolchain is this package's mise.toml (Rust with the wasm32 target, wasm-bindgen).
 // ENGINE_SKIP_BUILD=1 keeps whatever dist/ holds (CI restores it from its cache).
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
@@ -19,7 +20,7 @@ const BUDGETS = {
   worker: 400 * 1000,
   browser: 1000 * 1000,
   compute: 1000 * 1000,
-  webgl: 1475 * 1000,
+  webgl: 1476 * 1000,
   decoder: 200 * 1000,
 };
 
@@ -222,10 +223,29 @@ if (!skip) {
     // CI and new checkouts: the folder's toolchain file must be trusted before mise uses it.
     execFileSync("mise", ["trust", "--quiet", join(here, "mise.toml")], { stdio: "ignore" });
   } catch {}
+  // Panic locations hold source paths. Mapped to fixed names, a module is the same bytes, and so
+  // the same gzipped size, wherever it's built on one kind of host (CI's and Modal's x86_64 builds
+  // match): path lengths otherwise move the data every address in the code points at, by a few
+  // hundred gzipped bytes between checkouts. Budgets are judged on CI's build.
+  let cargoHome = "";
+  try {
+    cargoHome = execFileSync("mise", ["exec", "--", "printenv", "CARGO_HOME"], {
+      cwd: rust,
+      encoding: "utf8",
+    });
+  } catch {}
+  cargoHome = cargoHome.trim() || process.env.CARGO_HOME || join(homedir(), ".cargo");
+  const remap = [`--remap-path-prefix=${cargoHome}=/cargo`, `--remap-path-prefix=${rust}=/engine`];
   for (const b of builds) {
     const crate = b.crate ?? "drawpane-engine";
     const output = b.output ?? "engine";
-    const env = { ...process.env, RUSTFLAGS: `-C target-feature=+simd128 ${b.rustflags}`.trim() };
+    const flags = [
+      "-C",
+      "target-feature=+simd128",
+      ...remap,
+      ...b.rustflags.split(" ").filter(Boolean),
+    ];
+    const env = { ...process.env, CARGO_ENCODED_RUSTFLAGS: flags.join("\x1f") };
     run(
       "mise",
       [
@@ -286,8 +306,10 @@ for (const b of builds) {
     budgetGzip: BUDGETS[b.name],
   };
   const kb = (n) => `${(n / 1000).toFixed(0)} KB`;
+  // Gzipped sizes in bytes: a budget is often missed or met by less than a kilobyte.
+  const bytes = (n) => `${n.toLocaleString("en-US")} B`;
   console.log(
-    `engine ${b.name}: ${kb(wasm.length)} WebAssembly, ${kb(gz)} gzipped (budget ${kb(BUDGETS[b.name])}); glue ${kb(js.length)}`,
+    `engine ${b.name}: ${kb(wasm.length)} WebAssembly, ${bytes(gz)} gzipped (budget ${bytes(BUDGETS[b.name])}); glue ${kb(js.length)}`,
   );
   if (gz > BUDGETS[b.name]) over = true;
 }

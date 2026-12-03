@@ -1947,6 +1947,43 @@ is 153 bytes gzipped in `compute` (999,107 to 998,954) and 209 in `browser`; the
 `Debug` derives cost nothing, since no format string reaches a release module. The whole
 comparison is only about 2 KB gzipped of `compute`, so the sizes stay where #352 left them.
 
+With #394 it goes from 1,475 to 1,476 KB. Its drag repair (settled glass in every drag frame, cost
+bounded, coarse readers past the bound) took the module from 1,470,550 to 1,473,606 B with the
+motion prefix cache removed to pay for it. Review then measured that cache earning its place:
+drags the repair can't take (an image still uploading) repaint all ordinary paint each frame
+without it, 1.5 to 9.0 ms per frame on SwiftShader WebGL2. Restoring it costs 1,943 B; the rest of
+the review's fixes about 460 B. 96 B came back from deriving a reader's device reach from its
+local one, and 876 B from compiling naga's shader error reporting (codespan-reporting, termcolor,
+unicode-width) for size, as naga itself is: it only runs when a shader fails. CI built it to
+1,475,373 B. The fourth review's fixes (a repair's effects worked out once, mask outlines, layer
+blur reach, exact scratch credit) added about 60 B more with wgpu-types compiled for size as well
+(texture formats and limits, consulted when a resource is made and when WebGL2 encodes a pass's
+clears and copies, not in draw loops): CI built it to 1,475,443 B, and compute to 999,389 B. The
+fifth review's fixes (clip and mask bounds once a repair, footprints composited outward, planning
+overruns held) bring them to 1,475,776 B and 999,751 B on the x86_64 builder that matches CI.
+The sixth review's fixes (a path keeps its bounds, a clip or a mask is looked at only when an
+effect reaches it, and the present step keeps the frame on screen outside a repair's damage) add
+about 1 KB, paid for twice over. Naga's float math went through `num_traits::Float` without
+`std`, which links a second copy of libm (15.5 KB of WebAssembly) beside the one std already
+uses: `num-traits` with `std` drops it, 3.7 KB gzipped of `webgl`. In `compute`, the font parsing
+behind vello_encoding's glyph runs (skrifa, read-fonts) is linked but never runs, since glyphs
+reach it as outlines like every other path: compiled for size, it saves 6.2 KB gzipped. They
+build to 1,472,433 B and 993,420 B. The seventh review's fix (damage kept as up to eight
+separate boxes, a crop each, the frame on screen kept outside all of them) brings them to
+1,473,507 B and 994,405 B, and the eighth's (an exact region kept box by box apart from the
+boxes crops group it into) to 1,474,184 B and 995,178 B. The ninth's (a repair only from an exact
+frame and within 32 boxes and 64 copies, otherwise the moving path until release) leaves them at
+1,473,957 B and 995,285 B, and the tenth's (a repair continues only from a presentation it
+composed, decides before it waits, and has no retained-tiles fallback) at 1,473,785 B and
+994,827 B, and the eleventh's (no holds for planning overruns) at 1,473,658 B and 994,770 B.
+
+Sizes also depended on the checkout. Panic locations held the Cargo home's path, and its length
+moves the data every address in the code points at: one commit measured 1,476,249 B on CI and
+Modal and 1,475,915 B in a local checkout. `build.mjs` now maps that path and the engine's own to
+fixed names and prints sizes in bytes, and CI's and Modal's x86_64 builds match to the byte. An
+aarch64 host still builds a few hundred bytes apart from them, so a budget is judged on CI's
+number.
+
 ### Measured on a T4 (three paired runs against main with #330)
 
 Figma's G2 replayed in the file bench (`zoom, figma G2`, draft PR #331): the iOS kit's Control

@@ -313,6 +313,12 @@ export interface GpuCounters {
   readonly overview: number;
   /** Overview tiles dropped: a list or background changed, the overview moved, or one failed to draw. */
   readonly overviewLost: number;
+  /**
+   * Bytes the engine books for its frames, tiles, scratch targets and caches. Its `gpu_bytes`
+   * limit also counts readers' and blends' working textures and read-backs in flight, so this is
+   * a part of what the limit holds, not the headroom left under it.
+   */
+  readonly bookedBytes: number;
 }
 
 /** What drawing ahead between frames did (`RenderEngine.renderGpuAhead`). */
@@ -1470,6 +1476,7 @@ export class RenderEngine {
       motionBackoff: v[rest + 5] ?? 0,
       overview: v[rest + 6] ?? 0,
       overviewLost: v[rest + 7] ?? 0,
+      bookedBytes: v[rest + 8] ?? 0,
     };
   }
 

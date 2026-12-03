@@ -234,6 +234,19 @@ impl IRect {
     pub fn is_empty(&self) -> bool {
         self.x1 <= self.x0 || self.y1 <= self.y0
     }
+    /// The box round both.
+    pub fn union(self, o: Self) -> Self {
+        Self {
+            x0: self.x0.min(o.x0),
+            y0: self.y0.min(o.y0),
+            x1: self.x1.max(o.x1),
+            y1: self.y1.max(o.y1),
+        }
+    }
+    /// Whether the two share a point (edges count).
+    pub fn meets(self, o: Self) -> bool {
+        self.x0 <= o.x1 && o.x0 <= self.x1 && self.y0 <= o.y1 && o.y0 <= self.y1
+    }
     pub fn intersect(self, o: Self) -> Self {
         Self {
             x0: self.x0.max(o.x0),
@@ -241,6 +254,40 @@ impl IRect {
             x1: self.x1.min(o.x1),
             y1: self.y1.min(o.y1),
         }
+    }
+    /// The boxes of a `w` x `h` frame outside all of `boxes`, disjoint: bands between the boxes'
+    /// edges, top down, and in each the spans no box covers, left to right. `n` boxes in bands of
+    /// their own, one after another, take `3n + 1`; boxes sharing bands take more.
+    pub fn outside(boxes: &[Self], w: i32, h: i32) -> Vec<Self> {
+        let mut out = Vec::new();
+        let mut y0 = 0;
+        while y0 < h {
+            let y1 = boxes.iter().fold(h, |m, k| {
+                let m = if k.y0 > y0 { m.min(k.y0) } else { m };
+                if k.y1 > y0 { m.min(k.y1) } else { m }
+            });
+            let mut x = 0;
+            while x < w {
+                let next = boxes.iter().fold((w, w), |m, k| {
+                    if k.y0 <= y0 && k.y1 >= y1 && k.x1 > x.max(k.x0) {
+                        m.min((k.x0, k.x1))
+                    } else {
+                        m
+                    }
+                });
+                if next.0.min(w) > x {
+                    out.push(Self {
+                        x0: x,
+                        y0,
+                        x1: next.0.min(w),
+                        y1,
+                    });
+                }
+                x = next.1;
+            }
+            y0 = y1;
+        }
+        out
     }
     #[cfg(feature = "gpu-common")]
     pub(crate) fn contains_rect(self, o: Self) -> bool {
@@ -7465,5 +7512,78 @@ mod rim_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod outside_tests {
+    use super::IRect;
+
+    fn check(boxes: &[IRect], w: i32, h: i32) -> Vec<IRect> {
+        let out = IRect::outside(boxes, w, h);
+        let mut seen = vec![0u8; (w * h) as usize];
+        for r in &out {
+            assert!(
+                !r.is_empty() && r.x0 >= 0 && r.y0 >= 0 && r.x1 <= w && r.y1 <= h,
+                "{r:?}"
+            );
+            for y in r.y0..r.y1 {
+                for x in r.x0..r.x1 {
+                    seen[(y * w + x) as usize] += 1;
+                }
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let inside = boxes.iter().any(|b| x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1);
+                // Every pixel outside the boxes copied once, none inside them.
+                assert_eq!(seen[(y * w + x) as usize], u8::from(!inside), "({x}, {y}) in {boxes:?}");
+            }
+        }
+        out
+    }
+
+    fn rect(x0: i32, y0: i32, x1: i32, y1: i32) -> IRect {
+        IRect { x0, y0, x1, y1 }
+    }
+
+    #[test]
+    fn outside_tiles_the_rest_of_the_frame() {
+        assert_eq!(check(&[], 7, 5), vec![rect(0, 0, 7, 5)]);
+        assert!(check(&[rect(-3, -3, 10, 10)], 7, 5).is_empty());
+        // Past the frame on every side, empty, overlapping and touching boxes.
+        check(&[rect(-4, 2, 3, 9), rect(5, -2, 12, 3), rect(4, 4, 4, 9)], 9, 7);
+        check(&[rect(1, 1, 5, 4), rect(3, 2, 8, 6), rect(8, 0, 9, 6)], 10, 8);
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = |n: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % n as u32) as i32
+        };
+        for _ in 0..400 {
+            let (w, h) = (8 + next(40), 8 + next(30));
+            let boxes: Vec<IRect> = (0..next(10))
+                .map(|_| {
+                    let (x, y) = (next(w + 8) - 4, next(h + 8) - 4);
+                    rect(x, y, x + 1 + next(w / 2), y + 1 + next(h / 2))
+                })
+                .collect();
+            check(&boxes, w, h);
+        }
+    }
+
+    #[test]
+    fn copies_grow_with_how_boxes_share_bands() {
+        // Boxes in bands of their own, one after another, take 3n + 1: 21 of them reach a
+        // repair's cap of 64.
+        let boxes: Vec<IRect> = (0..21)
+            .map(|k| rect(3 * k + 1, 3 * k + 1, 3 * k + 2, 3 * k + 2))
+            .collect();
+        assert_eq!(check(&boxes, 66, 66).len(), 64);
+        // Side by side with nested spans, each band holds more of them: 8 take 81. No layout is
+        // the worst for a given count, so the repair counts its copies instead.
+        let boxes: Vec<IRect> = (0..8).map(|i| rect(4 * i + 1, i + 1, 4 * i + 2, 17 - i)).collect();
+        assert_eq!(check(&boxes, 34, 18).len(), 81);
     }
 }

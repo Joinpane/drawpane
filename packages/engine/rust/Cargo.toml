@@ -49,6 +49,9 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 js-sys = "0.3"
 futures-channel = { version = "0.3", optional = true }
 web-sys = { version = "0.3", optional = true, features = ["Document", "Element", "Event", "EventTarget", "HtmlCanvasElement", "ImageBitmap", "OffscreenCanvas", "console", "Window", "Performance"] }
+# Not used directly: naga's float math goes through `num_traits::Float`, which without `std` links
+# a second copy of libm (about 15 KB of WebAssembly) beside the one std already uses.
+num-traits = { version = "0.2", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 drawpane-engine = { path = ".", features = ["test-kernels"] }
@@ -63,6 +66,26 @@ strip = "debuginfo"
 # Naga runs once at WebGL2 shader-module creation; optimize it for size so the WebGL2 module stays
 # under its 1.4 MB gzipped budget without touching hot-path rendering code.
 [profile.release.package.naga]
+opt-level = "z"
+
+# Naga's shader error reports: formatted only when a shader fails, never on a frame's path.
+[profile.release.package.codespan-reporting]
+opt-level = "z"
+[profile.release.package.termcolor]
+opt-level = "z"
+[profile.release.package.unicode-width]
+opt-level = "z"
+
+# Texture formats and limits: consulted when a resource is made and when WebGL2 encodes a pass's
+# clears and copies, not in draw loops (a 475-lens drag measured the same at "s", within noise).
+[profile.release.package.wgpu-types]
+opt-level = "z"
+
+# Font parsing behind vello_encoding's glyph runs: linked into the compute build, never run there
+# (glyphs reach it as outlines, like every other path).
+[profile.release.package.skrifa]
+opt-level = "z"
+[profile.release.package.read-fonts]
 opt-level = "z"
 
 # The fuzz and property tests render thousands of frames: keep them fast in debug builds.

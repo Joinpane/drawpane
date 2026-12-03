@@ -1180,7 +1180,9 @@ impl Engine {
     /// What made the GPU's Vello renders and scene flushes since it started (`GpuCounters`), for
     /// profiling: the renders by purpose (11), the flushes by cause (15), then isolation scopes,
     /// shadow mask misses and hits, tile pauses, then tiles nothing stood in for started while
-    /// moving, moving frames held back for the GPU, and overview tiles drawn and dropped. Empty
+    /// moving, moving frames held back for the GPU, overview tiles drawn and dropped, and last the
+    /// bytes the engine books for its frames, tiles, scratch targets and caches (the `gpu_bytes`
+    /// limit counts these, readers' and blends' working textures and read-backs in flight). Empty
     /// without a GPU.
     #[wasm_bindgen(js_name = gpuCounters)]
     pub fn gpu_counters(&self) -> Vec<u32> {
@@ -1188,12 +1190,13 @@ impl Engine {
             return Vec::new();
         };
         let c = g.counters;
-        let mut v = Vec::with_capacity(34);
+        let mut v = Vec::with_capacity(35);
         v.extend_from_slice(&c.renders);
         v.extend_from_slice(&c.flushes);
         v.extend_from_slice(&[c.scopes, c.shadow_misses, c.shadow_hits, c.pauses]);
         v.extend_from_slice(&[c.motion_must, c.motion_backoff, c.overview]);
         v.push(g.tiles.overview_lost);
+        v.push(g.booked_bytes() as u32);
         v
     }
 

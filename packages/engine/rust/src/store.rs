@@ -223,6 +223,22 @@ pub struct Applied {
     pub structural: bool,
     /// The records it changed (set, moved, removed), before any structure changed.
     pub touched: Vec<u32>,
+    /// `changes` before a page-wide entry replaced the records' own (a root flush that moved
+    /// can round overlapping draws elsewhere differently): where pixels change beyond that
+    /// rounding, which stays within the level a tile may differ from its whole frame by.
+    pub precise: Option<Vec<Dirty>>,
+}
+
+/// An effect a frame draws (`Store::effects`).
+pub struct Effect {
+    /// Its footprint on the device, enclosing layer effects' reach included.
+    pub rect: Rect,
+    /// The GPU passes it runs.
+    pub passes: u32,
+    /// It reads the backdrop.
+    pub reader: bool,
+    /// It holds a generic read, which could sample glass output.
+    pub generic: bool,
 }
 
 pub struct Store {
@@ -485,6 +501,7 @@ impl Store {
                 noop: false,
                 structural: true,
                 touched: Vec::new(),
+                precise: None,
             });
         }
         for PassAncestor {
@@ -541,6 +558,7 @@ impl Store {
             }
         }
         let mut changes = self.changes(std::mem::take(&mut txn.before), &txn.touched, &refined);
+        let mut precise = None;
         if let Some(PageScope {
             before_rect,
             replay: true,
@@ -555,6 +573,7 @@ impl Store {
             if let Some(rect) = page_rect {
                 // This entry also reaches every reader over it. Covered record changes would
                 // only add redundant rectangles to the same invalidation sweep.
+                precise = Some(changes.clone());
                 changes.retain(|d| rect.union(d.rect) != rect);
                 changes.push(Dirty {
                     rect,
@@ -580,6 +599,7 @@ impl Store {
             noop: !changed,
             structural: self.structure != before_structure,
             touched,
+            precise,
         })
     }
 
@@ -631,6 +651,7 @@ impl Store {
             noop: false,
             structural: true,
             touched: Vec::new(),
+            precise: None,
         })
     }
 
@@ -2086,6 +2107,131 @@ impl Store {
         false
     }
 
+    /// The effects a frame under `view` draws, for a repair's cost (`Gpu::repair_edit`), worked
+    /// out once a repair: each with its GPU passes (backdrop readers, shadows, post effects) and
+    /// its footprint on the device, enclosing layer effects' reach included. Only what the paint
+    /// walk draws counts: nothing under a hidden or fully transparent layer, and only where every
+    /// ancestor's clip and every mask over it can show it (an outline mask by its path, a picture
+    /// mask by what it paints, a device pixel to spare). A clip or a mask is looked at only when
+    /// an effect's walk reaches it, once a call, and a path keeps its bounds: the work grows with
+    /// the effects and their depth, never with paths or with layers no effect is under. None
+    /// once `past` says planning is out of time (asked before each effect).
+    pub fn effects(&self, view: Affine, past: &dyn Fn() -> bool) -> Option<Vec<Effect>> {
+        let spare = 2.0 / view.determinant().abs().sqrt().max(1e-9);
+        // World rectangles a record's paint must fall in to show, worked out the first time a
+        // walk reaches their parent: `clips` maps a parent to its children's clip (out of range
+        // when it has none), `scope` a masked child to its mask's.
+        let mut covers: Vec<Rect> = Vec::new();
+        let (mut scope, mut clips) = (HashMap::<u32, usize>::new(), HashMap::<u32, usize>::new());
+        let mut out = Vec::new();
+        'nodes: for (&id, node) in &self.nodes {
+            let r = &node.record;
+            let (mut passes, mut generic) = (4 * r.post_effects.len() as u32, false);
+            for op in &r.ops {
+                passes += match op {
+                    Op::Glass(_) => 13,
+                    Op::BackgroundBlur(_) | Op::ProgressiveBlur(_) => 5,
+                    Op::Read { .. } => {
+                        generic = true;
+                        2
+                    }
+                    Op::DropShadow { .. } | Op::InnerShadow { .. } => 2,
+                    _ => 0,
+                };
+            }
+            if passes == 0 || id == ROOT {
+                continue;
+            }
+            if past() {
+                return None;
+            }
+            let Some(mut e) = self.world_extent(id) else {
+                continue;
+            };
+            // Outward, as the paint walk composites it: a mask and its parent's clip cut what
+            // shows, and then the parent's layer effects spread it (`dirty_extent`), before the
+            // next clip out.
+            let mut at = id;
+            while at != ROOT {
+                let Some(c) = self.nodes.get(&at) else {
+                    continue 'nodes;
+                };
+                if c.record.hidden() || c.record.opacity <= 0.0 {
+                    continue 'nodes;
+                }
+                let clip = *clips.entry(c.parent).or_insert_with(|| {
+                    let Some(p) = self.nodes.get(&c.parent) else {
+                        return usize::MAX;
+                    };
+                    // A mask covers the siblings after it, up to one that ends it.
+                    let mut mask = None;
+                    let masked = if self.parent_has_mask(c.parent) {
+                        &p.children[..]
+                    } else {
+                        &[]
+                    };
+                    for &k in masked {
+                        let Some(r) = self.nodes.get(&k).map(|n| &n.record).filter(|r| !r.hidden()) else {
+                            continue;
+                        };
+                        if r.is_mask() {
+                            // An outline mask covers its path, a picture mask what it paints.
+                            let cover = if r.is_picture_mask() {
+                                self.world_extent(k)
+                            } else {
+                                r.entry_bounds(0, &|g| self.glyphs.bounds(g))
+                                    .map(|b| bbox(self.world(k), b))
+                            };
+                            mask = cover.map(|m| {
+                                covers.push(m.inflate(spare, spare));
+                                covers.len() - 1
+                            });
+                        } else if r.ends_mask() {
+                            mask = None;
+                        } else if let Some(i) = mask {
+                            scope.insert(k, i);
+                        }
+                    }
+                    match self.children_clip(&p.record).filter(|_| c.parent != ROOT) {
+                        Some(clip) => {
+                            covers.push(bbox(self.world(c.parent), clip));
+                            covers.len() - 1
+                        }
+                        None => usize::MAX,
+                    }
+                });
+                if let Some(&i) = scope.get(&at) {
+                    e = e.intersect(covers[i]);
+                }
+                if c.parent != ROOT
+                    && let Some(p) = self.nodes.get(&c.parent).map(|p| &p.record)
+                {
+                    if let Some(&cover) = covers.get(clip) {
+                        e = e.intersect(cover);
+                    }
+                    let mut pad = p.post_dirty_pad();
+                    if p.blend != 0 || (p.isolate() && p.opacity < 1.0) {
+                        pad = pad.max(self.bounds_and_pad(c.parent).1);
+                    }
+                    if e.width() > 0.0 && e.height() > 0.0 {
+                        e = e.inflate(pad, pad);
+                    }
+                }
+                at = c.parent;
+            }
+            // `intersect` leaves an empty rectangle where a clip or a mask hides it all.
+            if e.width() > 0.0 && e.height() > 0.0 {
+                out.push(Effect {
+                    rect: bbox(view, e),
+                    passes,
+                    reader: r.reads().is_some(),
+                    generic,
+                });
+            }
+        }
+        Some(out)
+    }
+
     /// Where the touched records paint now, added to where they painted before.
     fn changes(&mut self, before: Vec<Dirty>, touched: &[u32], refined: &HashSet<u32>) -> Vec<Dirty> {
         let mut items = before;
@@ -2116,6 +2262,12 @@ impl Store {
     /// before the next patch: it uses the paint order the graph has now.
     pub fn dirty(&mut self, changes: &[Dirty], view: Affine, slop: f64) -> Vec<Rect> {
         self.dirty_with(changes, view, slop, true)
+    }
+
+    /// `dirty` with every reader's reach worked out on the device under `view`, not from boxes
+    /// kept in page units: what a repair of a frame drawn under `view` redraws.
+    pub fn dirty_on(&mut self, changes: &[Dirty], view: Affine, slop: f64) -> Vec<Rect> {
+        self.dirty_with(changes, view, slop, false)
     }
 
     /// `dirty`, with the readers' page boxes kept a revision (`cached`) or worked out afresh.
@@ -2263,6 +2415,11 @@ impl Store {
                 .map_or(box_rect, |cb| cb.union(box_rect));
             let device = view * self.world(id);
             let paint = device.transform_rect_bbox(b);
+            // What it samples on the device: under a skew or a non-uniform scale the local halo
+            // mapped through the transform falls short on the compressed axis.
+            let [sa, sb, sc, sd, ..] = device.as_coeffs();
+            let stretch = (sa.abs() + sc.abs()).max(sb.abs() + sd.abs());
+            let reach = r.device_reach(stretch).map_or(0.0, |r| r.ceil() + 2.0);
             // A reader's result passes through its own and enclosing layer effects.
             // Include that expanded output in damage and in later reader dependencies.
             let paints = self
@@ -2271,7 +2428,9 @@ impl Store {
             out.push(DirtyReader {
                 order,
                 end,
-                reads: device.transform_rect_bbox(b.inflate(halo, halo)),
+                reads: device
+                    .transform_rect_bbox(b.inflate(halo, halo))
+                    .union(paint.inflate(reach, reach)),
                 paints,
                 // Its own subtree's changes are above it, unless it reads (any of its reads)
                 // after its children are drawn.
@@ -2504,6 +2663,12 @@ impl Store {
             })
             .min()
     }
+}
+
+/// `t.transform_rect_bbox(r)`, kept out of line for `Store::effects`.
+#[inline(never)]
+fn bbox(t: Affine, r: Rect) -> Rect {
+    t.transform_rect_bbox(r)
 }
 
 fn overlaps(a: Rect, b: Rect) -> bool {

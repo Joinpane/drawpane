@@ -267,6 +267,7 @@ dependencies = [
  "futures-channel",
  "js-sys",
  "miniz_oxide 0.8.9",
+ "num-traits",
  "vello_common",
  "vello_cpu",
  "vello_encoding",
