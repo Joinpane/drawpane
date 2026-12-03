@@ -1990,8 +1990,8 @@ pub struct Gpu {
     repair_soft: bool,
     /// A repair ran in this gesture (`Gpu::repair_edit`).
     repair_gesture: bool,
-    /// Calls in a row a repair held the frame on screen (the GPU behind, or planning out of time):
-    /// none since a frame of the current state was shown, since release.
+    /// Calls in a row a repair held the frame on screen while the GPU was behind: none since a
+    /// frame of the current state was shown, since release.
     repair_behind: u8,
     /// The boxes of the frame a repair draws where it can't differ from the one on screen
     /// (`cur`), which shows this state there: the repair drew only inside the rest, so these are
@@ -9037,8 +9037,8 @@ impl Gpu {
         self.bytes
     }
 
-    /// A repair that can't draw this call: the canvas keeps showing `cur`, and what changed waits
-    /// in the ledger, repaired in one go for the latest state next call. A repair held for
+    /// A repair that can run waits for the GPU: the canvas keeps showing `cur`, and what changed
+    /// waits in the ledger, repaired in one go for the latest state next call. A repair held for
     /// frames can't draw exact readers in time: the gesture's repairs draw them coarsely. The
     /// count starts over once a frame of the current state is shown (`set_shown`) and at release.
     fn repair_hold(&mut self) -> Option<Result<DrawStats>> {
@@ -9079,10 +9079,11 @@ impl Gpu {
     /// keeps to main's moving path until release (None), so its quality never switches back and
     /// forth: so does a camera or size change, a frame on screen that can't be proved current, a
     /// limit that stops the crop, or readers reaching past the largest apron (the retained tiles
-    /// would show what changed late). A repair that can run holds the frame on screen
-    /// while the GPU is still drawing earlier frames, or when planning ran out of time (two
-    /// calls at most), and what changed waits for the next call. Some when a frame was presented:
-    /// the repaired one, the one shown unchanged, or the one on screen again while held.
+    /// would show what changed late), and so does planning that runs out of a repair's time
+    /// before it has decided. Only a repair that passed every check waits, and only for the GPU:
+    /// while it is still drawing earlier frames, the frame on screen stays and what changed waits
+    /// for the next call. Some when a frame was presented: the repaired one, the one shown
+    /// unchanged, or the one on screen again while held.
     #[allow(clippy::too_many_arguments)]
     pub fn repair_edit(
         &mut self,
@@ -9192,18 +9193,12 @@ impl Gpu {
             }
         };
         // What's drawn, worked out once: pricing and widening go over the list. Planning has a
-        // repair's time, checked inside every loop that can run long; out of it the frame on
-        // screen stays and what changed waits for the next call, unless it has stayed for two
-        // calls: then planning takes the time it needs (bounded by the effects, never by paths).
+        // repair's time, checked inside every loop that can run long; out of it, before it has
+        // decided, the gesture keeps to the moving path (main never waits for it either).
         let planned = now();
-        let limit = if self.repair_behind > 1 {
-            f64::INFINITY
-        } else {
-            REPAIR_FRAME_MS
-        };
-        let past = || now() - planned > limit;
+        let past = || now() - planned > REPAIR_FRAME_MS;
         let Some(effects) = store.effects(view, &past) else {
-            return self.repair_hold();
+            return off(self);
         };
         let meets = |a: Rect, b: Rect| a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
         let priced = |r: Rect| {
@@ -9224,7 +9219,7 @@ impl Gpu {
                 // Coarse readers take in the whole footprint of every reader the copy reaches: a
                 // lens is coarse throughout or keeps the pixels on screen.
                 if !whole_readers(&effects, &mut exact, size, &past) {
-                    return self.repair_hold();
+                    return off(self);
                 }
                 if !compact(&mut exact) {
                     return off(self);
@@ -9269,10 +9264,10 @@ impl Gpu {
         let Some(kept) = kept_copies(&exact, size) else {
             return off(self);
         };
-        // Planning that took a whole repair's time leaves no room to draw; a GPU still on earlier
-        // frames holds the frame on screen too. Only a repair that can run waits.
+        // Planning that took a whole repair's time leaves no room to draw. A GPU still on earlier
+        // frames holds the frame on screen: only a repair that passed every check waits.
         if past() {
-            return self.repair_hold();
+            return off(self);
         }
         if let Some(held) = behind(self) {
             return Some(held);

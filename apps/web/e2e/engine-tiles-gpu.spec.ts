@@ -1888,8 +1888,7 @@ function median(values: number[]): number {
  * lenses inside, and hidden masks: 4.4 million vertices a drag must never scan. Sometimes thirty
  * backdrop blurs over the drag make its repairs coarse. A peer's layer in a right-hand corner is
  * edited with one move each way, and glass sits between its damage and the drag's. Answers
- * both lists, the drag there and back (the way back with clock jumps at random reads of random
- * moves, three moves in a row at least), and the device boxes every change and every reader it
+ * both lists, the drag there and back, and the device boxes every change and every reader it
  * reaches stay in (`damageOf`).
  */
 function randomDragScene(
@@ -2176,11 +2175,6 @@ function randomDragScene(
           k === peerBack || (mode === "overflow" && k % 2 === 0) ? tint(k + 1) : undefined,
         ),
       );
-    const warps: Record<number, number> = {};
-    const run = int(0, back.length - 3);
-    for (let k = 0; k < back.length; k++) {
-      if (random() < 0.5 || (k >= run && k < run + 3)) warps[k] = int(1, 12);
-    }
     // Where each gesture leaves the repair for the moving path: from the cold frame, at the
     // peer's edit of the forty specks (more boxes than a repair keeps apart), or at the first
     // move with seventy specks.
@@ -2191,7 +2185,7 @@ function randomDragScene(
       twin: twin.finish(),
       gestures: [
         { patches: there, leaves: leaves[0] ?? there.length },
-        { patches: back, warps, leaves: leaves[1] ?? back.length },
+        { patches: back, leaves: leaves[1] ?? back.length },
       ],
       damage,
       untouched,
@@ -3219,55 +3213,6 @@ for (const build of ["browser", "webgl"] as const) {
       for (const row of moving) expect(row.ms, details).toBeLessThan(100);
     });
 
-    test("a planning overrun keeps the picture outside the change", async ({ page }) => {
-      // The review of #394 (re-check 5, P2): when planning overran its time, the drag went to the
-      // retained tiles, which redrew whole tiles: an untouched lens far from the drag flashed
-      // coarse for a frame (3,961 px, up to 197/255). The frame on screen now stays, and what
-      // changed is repaired next call.
-      test.setTimeout(240_000);
-      const list = new ListWriter(0xffffffff, 1);
-      list.reset();
-      list.set(1, ROOT, wireRect(0, 0, 480, 320, [solidFill([0.92, 0.87, 0.75, 1])]));
-      for (let i = 0; i < 24; i++) {
-        list.set(
-          10 + i,
-          ROOT,
-          wireRect(20 * i, 0, 8, 320, [solidFill(i % 2 ? [0.1, 0.2, 0.8, 1] : [0.9, 0.2, 0.1, 1])]),
-        );
-      }
-      list.set(101, ROOT, smallGlass(105, 80, 66, 64));
-      list.set(103, ROOT, smallGlass(390, 200, 64, 64));
-      list.set(2, ROOT, wireRect(95, 91, 18, 35, [solidFill([0.99, 0.8, 0.07, 1])]));
-      const view: ReplayView = { size: [480, 320], zoom: 1, x: 0, y: 0, dpr: 1 };
-      const farLens: [number, number, number, number] = [395, 205, 54, 54];
-      const { frames, release } = await replayEdits(
-        page,
-        build,
-        [...list.finish()],
-        movesOf(2, [100, 105, 110, 115, 120], 91),
-        view,
-        undefined,
-        farLens,
-        [0, 0, 0, 0],
-        farLens,
-        // The second move's fifth clock read is the planning cutoff's (calibrated on both
-        // backends): the clock jumps 12 ms there and stays ahead.
-        [1, 5],
-      );
-      const details = JSON.stringify({ frames, release });
-      for (const [i, frame] of frames.entries()) {
-        // The far lens never changes while the drag is elsewhere.
-        expect(frame.bandDelta, details).toBe(0);
-        expect(frame.farError, details).toBe(0);
-        // The overrun holds its frame (if not, the step missed the cutoff: recalibrate it);
-        // every other one is an exact repair.
-        if (i === 1) expect(frame, details).toMatchObject({ held: true, plan: 1 });
-        else expect(frame, details).toMatchObject({ exact: true, plan: 2 });
-      }
-      expect(release.exact, details).toBe(true);
-      expect(release.error, details).toBeLessThanOrEqual(2);
-    });
-
     // Two lenses over the stripes, a bar dragged under the near one; the far one is never in
     // reach. `extra` adds the scene's own records (ids from 1000).
     const twoLenses = (extra?: (list: ListWriter) => void) => {
@@ -3335,24 +3280,57 @@ for (const build of ["browser", "webgl"] as const) {
       expect(result?.release.error, details).toBeLessThanOrEqual(2);
     });
 
+    test("a planning overrun leaves the repair until release, never waiting", async ({ page }) => {
+      // The reviews of #394: when planning overran its time, the drag first went to the retained
+      // tiles (re-check 5: the far lens flashed coarse, 197/255), then held the frame on screen
+      // for up to two calls (re-check 11: before it had decided the repair could run, so a frame
+      // main would show waited, 27-32 ms on input). Planning out of time now hands the frame to
+      // main's moving path at once, for the rest of the gesture; the next gesture repairs again.
+      test.setTimeout(240_000);
+      const xs = [100, 105, 110, 115];
+      const results = await probeDrag(page, build, {
+        scene: twoLenses(),
+        twin: twoLenses(),
+        gestures: [
+          // The clock jumps 12 ms at the second move's fifth read, in planning.
+          { patches: movesOf(2, xs, 105), warps: { 1: 5 } },
+          { patches: movesOf(2, [120, 125, 130], 105, 5) },
+        ],
+        damage: twoLensDamage([...xs, 120, 125, 130]),
+      });
+      const details = JSON.stringify(results);
+      const [overrun, next] = results;
+      const frames = overrun?.frames ?? [];
+      expect(frames.length, details).toBe(4);
+      expect(frames[0], details).toMatchObject({ plan: 2, exact: true, held: false });
+      expect(frames[0]?.outside, details).toBeLessThanOrEqual(1);
+      // From the overrun on, main's moving path: never held, never exact again (if the second
+      // frame is exact, the jump missed planning: recalibrate the read).
+      for (const frame of frames.slice(1))
+        expect(frame, details).toMatchObject({ exact: false, held: false });
+      expect(overrun?.release.exact, details).toBe(true);
+      expect(overrun?.release.error, details).toBeLessThanOrEqual(2);
+      for (const frame of next?.frames ?? []) {
+        expect(frame, details).toMatchObject({ plan: 2, exact: true, held: false });
+        expect(frame.outside, details).toBeLessThanOrEqual(1);
+      }
+      expect(next?.release.exact, details).toBe(true);
+    });
+
     const untouchedGlass = {
       natural: "offscreen outline masks",
-      mixed: "overruns after holds and whole frames",
-      reset: "a hold carried past release",
       apron: "a drag from a frame that isn't exact keeps to the moving path",
     } as const;
-    for (const kind of ["natural", "mixed", "reset", "apron"] as const) {
+    for (const kind of ["natural", "apron"] as const) {
       test(`untouched glass never flashes: ${untouchedGlass[kind]}`, async ({ page }) => {
-        // The review of #394 (re-check 6, P2): after two held calls the drag fell back to the
-        // retained tiles, which redrew whole tiles: the far lens flashed coarse (3,961 px, up to
-        // 197/255). So did 24 offscreen outline masks drawn with 120,000-vertex paths (every
-        // call overran bounding them), an overrun after an exact whole frame (the held count
-        // survived it), and the first overrun of a gesture after one that only held. Now the
-        // frame on screen stays outside the damage whichever way a frame is drawn, the count
-        // starts over on every shown frame and at release, and the third call plans in full.
+        // The review of #394 (re-check 6, P2): 24 offscreen outline masks drawn with
+        // 120,000-vertex paths made every call overrun bounding them, and the drag fell back to
+        // the retained tiles, which redrew whole tiles: the far lens flashed coarse (3,961 px,
+        // up to 197/255). A mask is looked at only when an effect reaches it now.
         // A small backdrop blur reaching past the largest apron, which SwiftShader's software
         // adapter never settles exact: the drag starts from an inexact frame, so no repair runs
-        // and the moving path draws every move as main does (re-check 9).
+        // and the moving path draws every move as main does (re-check 9). Released frames are
+        // compared with the twin's, not with that inexact start (main differs from it too).
         test.setTimeout(240_000);
         const wide = (list: ListWriter) =>
           list.set(1000, ROOT, wireRect(200, 40, 40, 40, [blurOp(1500)]));
@@ -3371,51 +3349,34 @@ for (const build of ["browser", "webgl"] as const) {
             );
           }
         };
-        // The clock jumps 12 ms at the fifth read of a call, where 3a658c87 and b28ed08e read
-        // the planning cutoff.
-        const gestures =
-          kind === "natural" || kind === "apron"
-            ? [{ patches: movesOf(2, xs, 105) }]
-            : kind === "mixed"
-              ? [{ patches: movesOf(2, xs, 105), warps: { 0: 5, 1: 5, 2: 5, 4: 5, 6: 5, 8: 5 } }]
-              : [
-                  // Released after two held moves, then a jump on the next gesture's first.
-                  { patches: movesOf(2, [100, 105], 105), warps: { 0: 5, 1: 5 } },
-                  { patches: movesOf(2, [110, 115, 120], 105, 3), warps: { 0: 5 } },
-                ];
-        const results = await probeDrag(page, build, {
-          scene: twoLenses(kind === "natural" ? masks : kind === "apron" ? wide : undefined),
+        const [result] = await probeDrag(page, build, {
+          scene: twoLenses(kind === "natural" ? masks : wide),
           twin: twoLenses(kind === "apron" ? wide : undefined),
-          gestures,
+          gestures: [{ patches: movesOf(2, xs, 105) }],
           damage: twoLensDamage(
             xs,
             kind === "apron" ? [{ box: [200, 40, 40, 40], reach: 4000 }] : [],
           ),
           inexact: kind === "apron",
         });
-        const details = JSON.stringify(results);
-        for (const { frames, release } of results) {
-          if (kind !== "apron")
-            for (const frame of frames) expect(frame.outside, details).toBeLessThanOrEqual(1);
-          // Never held three calls in a row.
-          const held = frames.map((frame) => (frame.plan === 1 ? "h" : "-")).join("");
-          expect(held, details).not.toContain("hhh");
-          // Planning is quick: no call holds (drawing those masks is slow on main too, #396).
-          if (kind === "natural") for (const frame of frames) expect(frame.plan, details).toBe(2);
-          // No repair's crop, no held call.
-          if (kind === "apron")
-            for (const frame of frames) expect([1, 2], details).not.toContain(frame.plan);
-          expect(release.outside, details).toBeLessThanOrEqual(1);
-          if (kind === "apron") continue;
-          expect(release.exact, details).toBe(true);
-          expect(release.error, details).toBeLessThanOrEqual(2);
+        const details = JSON.stringify(result);
+        const frames = result?.frames ?? [];
+        for (const frame of frames) expect(frame.held, details).toBe(false);
+        if (kind === "apron") {
+          // No repair's crop, and release matches the twin's.
+          for (const frame of frames) expect([1, 2], details).not.toContain(frame.plan);
+          expect(result?.release.error, details).toBeLessThanOrEqual(2);
+          return;
         }
-        // The jumps landed in planning (if not, recalibrate the read).
-        if (kind === "mixed" || kind === "reset")
-          expect(
-            results.flatMap((g) => g.frames).some((f) => f.plan === 1),
-            details,
-          ).toBe(true);
+        // Planning is quick: every move a repair (drawing those masks is slow on main too,
+        // #396), and the far lens never changes.
+        for (const frame of frames) {
+          expect(frame.plan, details).toBe(2);
+          expect(frame.outside, details).toBeLessThanOrEqual(1);
+        }
+        expect(result?.release.outside, details).toBeLessThanOrEqual(1);
+        expect(result?.release.exact, details).toBe(true);
+        expect(result?.release.error, details).toBeLessThanOrEqual(2);
       });
     }
 
@@ -3912,7 +3873,9 @@ for (const build of ["browser", "webgl"] as const) {
     // Draws `scene` whole at rest, then in each animation frame a move's patches and a moving
     // frame, then a whole frame at rest. Answers each frame's plan, exactness and submissions,
     // and the colour at `probes` in every frame and at rest after. With `stall`, the GPU's
-    // completions are kept back while it moves, as on a GPU behind (no read-backs then).
+    // completions are kept back while it moves, as on a GPU behind (no read-backs then). With
+    // `jumps`, the clock jumps 12 ms at the `read`th read of each of the first `moves` moving
+    // frames and stays ahead.
     const peersDrive = async (
       page: Page,
       scene: number[],
@@ -3922,6 +3885,7 @@ for (const build of ["browser", "webgl"] as const) {
         pan?: [number, number];
         probes?: [number, number][];
         stall?: boolean;
+        jumps?: { read: number; moves: number } | undefined;
       },
     ) => {
       await openEngine(page, build);
@@ -3931,7 +3895,16 @@ for (const build of ["browser", "webgl"] as const) {
       );
       const expectedBackend = build === "webgl" ? "webgl2" : "webgpu";
       return page.evaluate(
-        async ({ moves, expectedBackend, size: [w, h], pan, probes, stall }) => {
+        async ({ moves, expectedBackend, size: [w, h], pan, probes, stall, jumps }) => {
+          const rawNow = performance.now.bind(performance);
+          let [jumpAt, reads, ahead] = [0, 0, 0];
+          Object.defineProperty(Performance.prototype, "now", {
+            configurable: true,
+            value: () => {
+              if (jumpAt && ++reads === jumpAt) ahead += 12;
+              return rawNow() + ahead;
+            },
+          });
           const name = "/engine.js";
           const glue = (await import(name)) as typeof import("@drawpane/engine/browser-glue");
           await glue.default({ module_or_path: "/engine_bg.wasm" });
@@ -3968,7 +3941,8 @@ for (const build of ["browser", "webgl"] as const) {
           const list = new Uint8Array(await (await fetch("/probe-scene")).arrayBuffer());
           requireOk(engine.apply(list));
           const bg = new Float32Array([1, 1, 1, 1]);
-          const draw = (moving: boolean) => {
+          const draw = (moving: boolean, jump = 0) => {
+            [jumpAt, reads] = [jump, 0];
             const out = engine.renderGpu?.(
               w,
               h,
@@ -3981,6 +3955,7 @@ for (const build of ["browser", "webgl"] as const) {
               moving ? 4 : 0,
               true,
             );
+            jumpAt = 0;
             if (!out) throw new Error("no GPU renderer");
             const row = { plan: out.plan, exact: out.exact, submits: out.submits };
             requireOk(out);
@@ -4000,10 +3975,10 @@ for (const build of ["browser", "webgl"] as const) {
             await sample();
             held = stall;
             const rows = [];
-            for (const patches of moves) {
+            for (const [k, patches] of moves.entries()) {
               await new Promise(requestAnimationFrame);
               for (const patch of patches) requireOk(engine.apply(new Uint8Array(patch)));
-              const row = draw(true);
+              const row = draw(true, jumps && k < jumps.moves ? jumps.read : 0);
               rows.push({ ...row, probes: stall ? [] : await sample() });
             }
             held = false;
@@ -4022,55 +3997,64 @@ for (const build of ["browser", "webgl"] as const) {
           pan: opts.pan ?? [0, 0],
           probes: opts.probes ?? [],
           stall: opts.stall ?? false,
+          jumps: opts.jumps,
         },
       );
     };
 
-    test("a reader too wide for a repair's apron keeps to the moving path, which shows every edit", async ({
-      page,
-    }) => {
-      // The review of #394 (re-check 10, P2): a peer moved a radius-1,500 backdrop blur over a
-      // panel and recoloured it on the first move. The repair handed that frame to the retained
-      // tiles, which drew one tile and kept the old panel as a stand-in, then took the tiles'
-      // frame as its own and copied the old panel and blur for seven moves (170/255; main shows
-      // the edit from the first move). A gesture that leaves the repair keeps to main's moving
-      // path until release, and a repair continues only from a presentation it composed.
-      test.setTimeout(240_000);
-      const list = new ListWriter(0xffffffff, 1);
-      list.reset();
-      list.set(1, ROOT, wireRect(0, 0, 1600, 960, [solidFill([0.92, 0.87, 0.75, 1])]));
-      for (let i = 0; i < 75; i++) {
-        const tint: Color = i % 2 ? [0.1, 0.2, 0.8, 1] : [0.9, 0.2, 0.1, 1];
-        list.set(10 + i, ROOT, wireRect(20 * i, 0, 8, 960, [solidFill(tint)]));
-      }
-      const panel = (color: Color) => wireRect(94, 85, 120, 150, [solidFill(color)]);
-      list.set(90, ROOT, panel([0, 0.1, 0.4, 1]));
-      list.set(91, ROOT, wireRect(4000, 89, 95, 96, [blurOp(1500)]));
-      list.set(92, ROOT, wireRect(1210, 668, 22, 60, [solidFill([0.3, 0.2, 0.3, 1])]));
-      list.set(93, ROOT, card([1203, 658, 76, 82], 0));
-      let revision = 1;
-      const moves = Array.from({ length: 8 }, (_, i) => {
-        const drag = new ListWriter(revision, ++revision);
-        drag.transform(92, [1, 0, 0, 1, 1213 + i * 3, 668]);
-        if (i !== 0) return [[...drag.finish()]];
-        const peer = new ListWriter(revision, ++revision);
-        peer.transform(91, [1, 0, 0, 1, 115, 89]);
-        peer.set(90, ROOT, panel([0.05, 0.77, 0.05, 1]));
-        return [[...drag.finish()], [...peer.finish()]];
+    for (const overrun of [false, true]) {
+      test(`a reader too wide for a repair's apron keeps to the moving path, which shows every edit${overrun ? ", planning out of time" : ""}`, async ({
+        page,
+      }) => {
+        // The review of #394 (re-check 10, P2): a peer moved a radius-1,500 backdrop blur over a
+        // panel and recoloured it on the first move. The repair handed that frame to the retained
+        // tiles, which drew one tile and kept the old panel as a stand-in, then took the tiles'
+        // frame as its own and copied the old panel and blur for seven moves (170/255; main shows
+        // the edit from the first move). A gesture that leaves the repair keeps to main's moving
+        // path until release, and a repair continues only from a presentation it composed.
+        // Re-check 11 (P2): with planning out of time on the first three moves (a 12 ms clock
+        // jump at the fourth read), the repair held the first two before it found the blur past
+        // its apron (submits 0, 0, 2; main 2, 2, 2). Planning out of time leaves the repair too.
+        test.setTimeout(240_000);
+        const list = new ListWriter(0xffffffff, 1);
+        list.reset();
+        list.set(1, ROOT, wireRect(0, 0, 1600, 960, [solidFill([0.92, 0.87, 0.75, 1])]));
+        for (let i = 0; i < 75; i++) {
+          const tint: Color = i % 2 ? [0.1, 0.2, 0.8, 1] : [0.9, 0.2, 0.1, 1];
+          list.set(10 + i, ROOT, wireRect(20 * i, 0, 8, 960, [solidFill(tint)]));
+        }
+        const panel = (color: Color) => wireRect(94, 85, 120, 150, [solidFill(color)]);
+        list.set(90, ROOT, panel([0, 0.1, 0.4, 1]));
+        list.set(91, ROOT, wireRect(4000, 89, 95, 96, [blurOp(1500)]));
+        list.set(92, ROOT, wireRect(1210, 668, 22, 60, [solidFill([0.3, 0.2, 0.3, 1])]));
+        list.set(93, ROOT, card([1203, 658, 76, 82], 0));
+        let revision = 1;
+        const moves = Array.from({ length: 8 }, (_, i) => {
+          const drag = new ListWriter(revision, ++revision);
+          drag.transform(92, [1, 0, 0, 1, 1213 + i * 3, 668]);
+          if (i !== 0) return [[...drag.finish()]];
+          const peer = new ListWriter(revision, ++revision);
+          peer.transform(91, [1, 0, 0, 1, 115, 89]);
+          peer.set(90, ROOT, panel([0.05, 0.77, 0.05, 1]));
+          return [[...drag.finish()], [...peer.finish()]];
+        });
+        // The panel, and the blur over it.
+        const result = await peersDrive(page, [...list.finish()], moves, {
+          size: [1600, 960],
+          probes: [
+            [100, 210],
+            [170, 132],
+          ],
+          jumps: overrun ? { read: 4, moves: 3 } : undefined,
+        });
+        const details = JSON.stringify(result);
+        const [panelAtRest, readerAtRest] = result.rest.probes;
+        // Every move submits, as main does, and shows the new panel.
+        for (const row of result.rows) expect(row.submits, details).toBeGreaterThan(0);
+        for (const row of result.rows) expect(row.probes[0], details).toEqual(panelAtRest);
+        expect(result.rows.at(-1)?.probes[1], details).toEqual(readerAtRest);
       });
-      // The panel, and the blur over it.
-      const result = await peersDrive(page, [...list.finish()], moves, {
-        size: [1600, 960],
-        probes: [
-          [100, 210],
-          [170, 132],
-        ],
-      });
-      const details = JSON.stringify(result);
-      const [panelAtRest, readerAtRest] = result.rest.probes;
-      for (const row of result.rows) expect(row.probes[0], details).toEqual(panelAtRest);
-      expect(result.rows.at(-1)?.probes[1], details).toEqual(readerAtRest);
-    });
+    }
 
     test("peers' edits past what a repair keeps apart never wait for the GPU", async ({ page }) => {
       // The review of #394 (re-check 10, P2): 22 peers' edits in bands of their own (67 copies
@@ -4108,10 +4092,11 @@ for (const build of ["browser", "webgl"] as const) {
       }) => {
         // The review of #394 (re-check 6) found two more of the same kinds: planning work
         // growing with paths and hidden layers, and frames that changed pixels the drag never
-        // reached. A random small scene (`randomDragScene`) dragged there without clock jumps
-        // and back with them, at random reads of random moves. Every frame keeps what's outside
-        // the damage; render calls take about what they take without the hidden layers; each
-        // release settles exact. Re-checks 7 and 8 added a peer's edits (`row`: more than the
+        // reached. A random small scene (`randomDragScene`) dragged there and back. Every frame
+        // keeps what's outside the damage; render calls take about what they take without the
+        // hidden layers; each release settles exact. (The way back jumped the clock at random
+        // reads until re-check 11, for planning overruns held then; an overrun leaves the repair
+        // for the moving path now, which its own test covers.) Re-checks 7 and 8 added a peer's edits (`row`: more than the
         // repair once kept apart) and readers that grow to meet round glass (`growth`). Re-check 9
         // added a drag from a cold frame (`cold`) and peers changing more than the repair keeps
         // apart on every other move (`overflow`): those gestures keep to the moving path, as

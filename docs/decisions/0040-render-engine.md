@@ -1975,7 +1975,7 @@ boxes crops group it into) to 1,474,184 B and 995,178 B. The ninth's (a repair o
 frame and within 32 boxes and 64 copies, otherwise the moving path until release) leaves them at
 1,473,957 B and 995,285 B, and the tenth's (a repair continues only from a presentation it
 composed, decides before it waits, and has no retained-tiles fallback) at 1,473,785 B and
-994,827 B.
+994,827 B, and the eleventh's (no holds for planning overruns) at 1,473,658 B and 994,770 B.
 
 Sizes also depended on the checkout. Panic locations held the Cargo home's path, and its length
 moves the data every address in the code points at: one commit measured 1,476,249 B on CI and
